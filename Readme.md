@@ -1,13 +1,34 @@
 # QuaternionEngine
+Multipurpose Vulkan render engine specialized for physics simulation and solar system visualization
 
-Modular C++20 Vulkan renderer. Requires CMake 3.20+, the Vulkan SDK with glslangValidator, and KTX v2.
-Initialize dependencies with `git submodule update --init --recursive`.
+![](gallery/vk5.png)
 
-```cmake
-set(VULKAN_RENDERER_FEATURES MESH SHADOWS SSR)
-add_subdirectory(renderer)
-target_link_libraries(my_app PRIVATE vulkan_renderer::renderer)
-```
+>This repository is archived at the final open-source version. Future development continues privately.
 
-Choose `BASE`, `ALL` (default), or a list of modules from [renderer_features.cmake](src/cmake/renderer_features.cmake).
-The previous standalone application is on the [legacy](https://github.com/hydrogendeuteride/QuaternionEngine/tree/legacy) branch.
+## Introduction
+Work-In-Progress Vulkan render engine
+Current structure:
+- Flexible render graph system with multiple render passes, Hot reloading
+- Deferred rendering
+- PBR, cascaded shadows, normal mapping (MikkTSpace tangents optional)
+- GLTF loading and rendering, primitive creation and rendering
+- Supports texture compression(BCn, non glTF standard), LRU reload
+- Runtime object clicking, generation, movement
+- Multi light system
+- SSR
+- FXAA
+- Bloom
+- Floating origin with double precision coordinate system
+- Planet Rendering, Cubesphere-quadtree LOD Terrain system, Rayleigh-Mie scattering atmosphere
+- Sun
+- Physics engine integration (Jolt), sound (miniaudio)
+- Celestial mechanics (Kepler, n-body), navigation
+- ...AND making real game
+
+## Build prequsites
+- ktx software with libraries
+
+## Gallery
+![](gallery/vk.png)
+![](gallery/vk3.png)
+![](gallery/vk4.png)
