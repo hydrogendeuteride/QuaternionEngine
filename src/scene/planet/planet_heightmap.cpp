@@ -1,9 +1,12 @@
 #include "planet_heightmap.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <cmath>
 #include <filesystem>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -344,6 +347,41 @@ namespace planet
             }
         }
 
+        const std::filesystem::path tile_dir = std::filesystem::path(directory_path) / "detail";
+        const std::filesystem::directory_iterator end;
+        for (std::filesystem::directory_iterator it(tile_dir, ec); !ec && it != end; it.increment(ec))
+        {
+            const auto &path = it->path();
+            if (path.extension() != ".ktx2") continue;
+            const std::string name = path.stem().string();
+            char face_name[3]{};
+            unsigned int level = 0, x = 0, y = 0;
+            int consumed = 0;
+            if (std::sscanf(name.c_str(), "%2[a-z]_%u_%u_%u%n", face_name, &level, &x, &y, &consumed) != 4 ||
+                static_cast<size_t>(consumed) != name.size() || level == 0 || level > 14 ||
+                x >= (1u << level) || y >= (1u << level))
+            {
+                continue;
+            }
+            for (size_t index = 0; index < loaded_faces.size(); ++index)
+            {
+                if (std::string_view(face_name) != cube_face_name(static_cast<CubeFace>(index))) continue;
+                auto tile = std::make_shared<HeightTile>();
+                tile->level = level;
+                tile->x = x;
+                tile->y = y;
+                if (load_heightmap_bc4(path.string(), tile->data))
+                {
+                    loaded_faces[index].detail_tiles.push_back(std::move(tile));
+                }
+                break;
+            }
+        }
+        for (auto &face : loaded_faces)
+        {
+            std::ranges::sort(face.detail_tiles, [](const auto &a, const auto &b) { return a->level > b->level; });
+        }
+
         out_faces = std::move(loaded_faces);
         return true;
 #endif
@@ -399,11 +437,11 @@ namespace planet
             return 0.0f;
         }
 
-        const float uu = glm::clamp(u, 0.0f, 1.0f);
-        const float vv = glm::clamp(v, 0.0f, 1.0f);
-
-        const float x = uu * static_cast<float>(view.width - 1u);
-        const float y = vv * static_cast<float>(view.height - 1u);
+        // Match normalized linear sampling of the same texture in Vulkan.
+        const float x = glm::clamp(u * static_cast<float>(view.width) - 0.5f,
+                                   0.0f, static_cast<float>(view.width - 1u));
+        const float y = glm::clamp(v * static_cast<float>(view.height) - 0.5f,
+                                   0.0f, static_cast<float>(view.height - 1u));
 
         const uint32_t x0 = static_cast<uint32_t>(std::floor(x));
         const uint32_t y0 = static_cast<uint32_t>(std::floor(y));
@@ -427,6 +465,28 @@ namespace planet
         const float hx0 = glm::mix(h00, h10, tx);
         const float hx1 = glm::mix(h01, h11, tx);
         return glm::mix(hx0, hx1, ty);
+    }
+
+    SurfaceHeight sample_surface_height(const HeightFace &face, float u, float v, uint32_t base_mip,
+                                        uint32_t patch_level, uint32_t patch_resolution)
+    {
+        const float base = sample_height(face, u, v, base_mip);
+        for (const auto &tile : face.detail_tiles)
+        {
+            if (patch_resolution != 0 && patch_level < tile->level) continue;
+            const float scale = static_cast<float>(1u << tile->level);
+            const float local_u = u * scale - static_cast<float>(tile->x);
+            const float local_v = v * scale - static_cast<float>(tile->y);
+            const float edge = std::min({local_u, local_v, 1.0f - local_u, 1.0f - local_v});
+            if (edge <= 0.0f) continue;
+
+            const uint32_t mip = patch_resolution == 0 ? 0 :
+                    choose_height_mip_level(tile->data, patch_level - tile->level, patch_resolution);
+            const float weight = glm::smoothstep(0.0f, 1.0f / 16.0f, edge);
+            const float detail = sample_height(tile->data, local_u, local_v, mip);
+            return {glm::mix(base, detail, weight), weight};
+        }
+        return {base, 0.0f};
     }
 
     float sample_height_variance(const HeightFace &face, float u, float v, uint32_t mip_level)

@@ -4,7 +4,7 @@
 const float PLANET_OCEAN_MASK_LO = 0.45;
 const float PLANET_OCEAN_MASK_HI = 0.55;
 const float PLANET_OCEAN_EDGE_MIN = 0.002;
-const float PLANET_OCEAN_COVERAGE_EPS = 0.001;
+const float PLANET_OCEAN_COVERAGE_VISIBLE = 0.5;
 
 float planet_ocean_strength()
 {
@@ -36,12 +36,12 @@ float sample_planet_ocean_coverage(vec2 uv)
 
 float planet_ocean_flag(float coverage)
 {
-    return coverage > PLANET_OCEAN_COVERAGE_EPS ? 1.0 : 0.0;
+    return coverage >= PLANET_OCEAN_COVERAGE_VISIBLE ? 1.0 : 0.0;
 }
 
 bool planet_ocean_visible(float coverage)
 {
-    return coverage > PLANET_OCEAN_COVERAGE_EPS;
+    return coverage >= PLANET_OCEAN_COVERAGE_VISIBLE;
 }
 
 #endif

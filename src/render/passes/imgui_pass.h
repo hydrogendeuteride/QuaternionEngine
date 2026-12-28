@@ -15,7 +15,7 @@ public:
     const char *getName() const override { return "ImGui"; }
 
     void register_graph(class RenderGraph *graph,
-                        RGImageHandle swapchainHandle);
+                        RGImageHandle swapchainHandle, bool clear = false);
 
 private:
     EngineContext *_context = nullptr;

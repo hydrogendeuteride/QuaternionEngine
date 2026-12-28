@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 // Cross-platform input codes loosely based on USB HID usage IDs (and SDL scancodes).
@@ -64,7 +65,9 @@ enum class Key : uint16_t
     Comma = 54,
     Period = 55,
     Slash = 56,
+    F9 = 66,
 
+    Home = 74,
     Delete = 76,
     ArrowRight = 79,
     ArrowLeft = 80,
@@ -97,12 +100,32 @@ enum class CursorMode : uint8_t
     Relative = 2,
 };
 
+constexpr uint32_t mouse_button_mask(MouseButton button)
+{
+    return 1u << static_cast<uint32_t>(button);
+}
+
 struct InputModifiers
 {
     bool shift = false;
     bool ctrl = false;
     bool alt = false;
     bool super = false;
+};
+
+struct TextInputState
+{
+    // UTF-8 text committed during the current frame. SDL can split long text
+    // across events, so the input system concatenates all pieces in order.
+    std::string committed_utf8;
+
+    // UTF-8 text currently being composed by the platform IME. This persists
+    // across frames until composition changes, commits, or is cancelled.
+    std::string composing_utf8;
+    int32_t selection_start = 0;
+    int32_t selection_length = 0;
+
+    bool has_composition() const { return !composing_utf8.empty(); }
 };
 
 struct InputEvent
@@ -123,6 +146,7 @@ struct InputEvent
 
     Key key = Key::Unknown;
     MouseButton mouse_button = MouseButton::Left;
+    uint8_t click_count = 0;
 
     glm::vec2 mouse_pos{0.0f};
     glm::vec2 mouse_delta{0.0f};
@@ -144,11 +168,13 @@ public:
     bool mouse_down(MouseButton button) const;
     bool mouse_pressed(MouseButton button) const;
     bool mouse_released(MouseButton button) const;
+    bool mouse_double_clicked(MouseButton button) const;
 
     glm::vec2 mouse_position() const { return _mouse_pos; }
     glm::vec2 mouse_delta() const { return _mouse_delta; }
     glm::vec2 wheel_delta() const { return _wheel_delta; }
     InputModifiers modifiers() const { return _mods; }
+    bool focused() const { return _focused; }
 
 private:
     friend class InputSystem;
@@ -157,7 +183,7 @@ private:
     static size_t mouse_index(MouseButton button);
 
     void set_key(Key key, bool down, bool repeat);
-    void set_mouse_button(MouseButton button, bool down);
+    void set_mouse_button(MouseButton button, bool down, uint8_t click_count = 0);
     void add_mouse_motion(const glm::vec2 &pos, const glm::vec2 &delta);
     void add_mouse_wheel(const glm::vec2 &delta);
     void set_modifiers(const InputModifiers &mods);
@@ -169,11 +195,13 @@ private:
     std::array<uint8_t, kMouseButtonCount> _mouse_down{};
     std::array<uint8_t, kMouseButtonCount> _mouse_pressed{};
     std::array<uint8_t, kMouseButtonCount> _mouse_released{};
+    std::array<uint8_t, kMouseButtonCount> _mouse_double_clicked{};
 
     glm::vec2 _mouse_pos{0.0f};
     glm::vec2 _mouse_delta{0.0f};
     glm::vec2 _wheel_delta{0.0f};
     InputModifiers _mods{};
+    bool _focused{true};
 };
 
 class InputSystem
@@ -203,6 +231,15 @@ public:
 
     const InputState &state() const { return _state; }
     std::span<const InputEvent> events() const { return _events; }
+    const TextInputState &text_input() const { return _text_input; }
+
+    // Cross-platform SDL text input control. The input area is in logical
+    // window coordinates and positions native IME candidate UI where supported.
+    void start_text_input();
+    void stop_text_input();
+    bool text_input_active() const;
+    void set_text_input_area(int32_t x, int32_t y, int32_t width, int32_t height);
+    void clear_text_composition();
 
     bool quit_requested() const { return _quit_requested; }
     bool window_minimized() const { return _window_minimized; }
@@ -213,6 +250,8 @@ public:
 
     CursorMode cursor_mode() const { return _cursor_mode; }
     void set_cursor_mode(CursorMode mode);
+    bool mouse_captured() const { return _mouse_captured; }
+    void set_mouse_capture(bool enabled);
 
     // Engine-internal: dispatch native platform events (SDL events today).
     void for_each_native_event(NativeEventCallback callback, void *user) const;
@@ -223,10 +262,12 @@ private:
 
     InputState _state{};
     std::vector<InputEvent> _events{};
+    TextInputState _text_input{};
 
     bool _quit_requested = false;
     bool _window_minimized = false;
     bool _resize_requested = false;
     uint32_t _last_resize_event_ms = 0;
     CursorMode _cursor_mode = CursorMode::Normal;
+    bool _mouse_captured = false;
 };

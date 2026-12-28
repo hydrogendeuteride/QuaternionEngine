@@ -24,12 +24,12 @@ void BackgroundPass::init(EngineContext *context)
 void BackgroundPass::init_background_pipelines()
 {
     ComputePipelineCreateInfo createInfo{};
-    createInfo.shaderPath = _context->getAssets()->shaderPath("gradient_color.comp.spv");
+    createInfo.shaderPath = _context->getAssets()->shaderPath("background/gradient_color.comp.spv");
     createInfo.descriptorTypes = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
     createInfo.pushConstantSize = sizeof(ComputePushConstants);
     _context->pipelines->createComputePipeline("gradient", createInfo);
 
-    createInfo.shaderPath = _context->getAssets()->shaderPath("sky.comp.spv");
+    createInfo.shaderPath = _context->getAssets()->shaderPath("background/sky.comp.spv");
     _context->pipelines->createComputePipeline("sky", createInfo);
 
     _context->pipelines->createComputeInstance("background.gradient", "gradient");
@@ -64,8 +64,8 @@ void BackgroundPass::init_background_pipelines()
     }
 
     GraphicsPipelineCreateInfo gp{};
-    gp.vertexShaderPath = _context->getAssets()->shaderPath("fullscreen.vert.spv");
-    gp.fragmentShaderPath = _context->getAssets()->shaderPath("background_env.frag.spv");
+    gp.vertexShaderPath = _context->getAssets()->shaderPath("common/fullscreen.vert.spv");
+    gp.fragmentShaderPath = _context->getAssets()->shaderPath("background/background_env.frag.spv");
     VkDescriptorSetLayout sl0 = _context->getDescriptorLayouts()->gpuSceneDataLayout();
     VkDescriptorSetLayout sl1 = _emptySetLayout; // placeholder for set=1
     VkDescriptorSetLayout sl2 = _emptySetLayout; // placeholder for set=2
@@ -116,7 +116,7 @@ void BackgroundPass::register_graph(RenderGraph *graph, RGImageHandle drawHandle
 
     // Route to compute or graphics depending on selected mode
     const ComputeEffect &effect = _backgroundEffects[_currentEffect];
-    if (std::string_view(effect.name) == std::string_view("env"))
+    if (!_context->plainBackground && std::string_view(effect.name) == std::string_view("env"))
     {
         graph->add_pass(
             "BackgroundEnv",
@@ -143,6 +143,7 @@ void BackgroundPass::register_graph(RenderGraph *graph, RGImageHandle drawHandle
                 VkDescriptorSet global = ctx->currentFrame->_frameDescriptors.allocate(
                     ctx->getDevice()->device(), ctx->getDescriptorLayouts()->gpuSceneDataLayout());
                 DescriptorWriter w0; w0.write_buffer(0, ubo.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+                ctx->writeSceneTextures(w0);
                 w0.update_set(ctx->getDevice()->device(), global);
 
                 // IBL/background set (set = 3)
@@ -150,14 +151,18 @@ void BackgroundPass::register_graph(RenderGraph *graph, RGImageHandle drawHandle
                 if (ctx->ibl)
                 {
                     VkImageView envView = _fallbackIbl2D.imageView;
-                    // Background shader expects sampler2D. Bind only 2D-compatible IBL sources.
-                    if (ctx->ibl->backgroundIs2D() && ctx->ibl->background().imageView)
+                    const auto background = ctx->ibl->background();
+                    const auto specular = ctx->ibl->specular();
+                    const bool positional_sun = ctx->getSceneData().sunPositionRadius.w > 0.0f;
+                    // Use black space when a positional Sun has no dedicated sky texture.
+                    if (ctx->ibl->backgroundIs2D() && background.imageView &&
+                        (!positional_sun || background.image != specular.image))
                     {
-                        envView = ctx->ibl->background().imageView;
+                        envView = background.imageView;
                     }
-                    else if (ctx->ibl->specularIs2D() && ctx->ibl->specular().imageView)
+                    else if (!positional_sun && ctx->ibl->specularIs2D() && specular.imageView)
                     {
-                        envView = ctx->ibl->specular().imageView;
+                        envView = specular.imageView;
                     }
 
                     VkDescriptorSetLayout iblLayout = ctx->ibl->descriptorLayout();
@@ -206,13 +211,19 @@ void BackgroundPass::register_graph(RenderGraph *graph, RGImageHandle drawHandle
                 }
 
                 ComputeEffect &eff = _backgroundEffects[_currentEffect];
+                ComputePushConstants data = eff.data;
+                if (ctx->plainBackground)
+                {
+                    data.data1 = glm::vec4(ctx->backgroundColor, 1.0f);
+                    data.data2 = data.data1;
+                }
 
                 ComputeDispatchInfo dispatchInfo = ComputeManager::createDispatch2D(
                     ctx->getDrawExtent().width, ctx->getDrawExtent().height);
-                dispatchInfo.pushConstants = &eff.data;
+                dispatchInfo.pushConstants = &data;
                 dispatchInfo.pushConstantSize = sizeof(ComputePushConstants);
 
-                const char *instanceName = (std::string_view(eff.name) == std::string_view("gradient"))
+                const char *instanceName = (ctx->plainBackground || std::string_view(eff.name) == std::string_view("gradient"))
                                            ? "background.gradient"
                                            : "background.sky";
                 ctx->pipelines->dispatchComputeInstance(cmd, instanceName, dispatchInfo);

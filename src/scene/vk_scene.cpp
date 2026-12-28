@@ -2,7 +2,9 @@
 
 #include "core/context.h"
 #include "core/util/logger.h"
+#if VKR_PLANET
 #include "scene/planet/planet_system.h"
+#endif
 
 #include "glm/gtx/norm.inl"
 #include <cmath>
@@ -104,15 +106,21 @@ void SceneManager::init(EngineContext *context)
     mainCamera.orientation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
 
     sceneData.ambientColor = glm::vec4(0.1f, 0.1f, 0.1f, 1.0f);
-    sceneData.sunlightDirection = glm::vec4(glm::normalize(glm::vec3(-0.2f, -1.0f, -0.3f)), 1.0f);
-    sceneData.sunlightColor = glm::vec4(1.0f, 1.0f, 1.0f, 3.0f);
+    sceneData.sunlightDirection.w = 1.0f;
+    setSunlightDirection(glm::vec3(-0.2f, -1.0f, -0.3f));
+    sceneData.sunlightColor = _sunlight_color;
 
     cameraRig.init(*this, mainCamera);
 
     _camera_position_local = world_to_local(mainCamera.position_world, get_world_origin());
 
-    _planetSystem = std::make_unique<PlanetSystem>();
-    _planetSystem->init(_context);
+#if VKR_PLANET
+    if (_context->renderer.planets)
+    {
+        _planetSystem = std::make_unique<PlanetSystem>();
+        _planetSystem->init(_context);
+    }
+#endif
 }
 
 WorldVec3 SceneManager::get_world_origin() const
@@ -122,12 +130,15 @@ WorldVec3 SceneManager::get_world_origin() const
 
 void SceneManager::cleanup()
 {
+#if VKR_PLANET
     if (_planetSystem)
     {
         _planetSystem->cleanup();
         _planetSystem.reset();
     }
+#endif
 
+#if VKR_MESH
     // Explicitly clear dynamic instances first to drop any extra shared_ptrs
     // that could keep GPU resources alive.
     clearMeshInstances();
@@ -143,33 +154,35 @@ void SceneManager::cleanup()
                      pendingGLTFRelease.size());
         pendingGLTFRelease.clear(); // drop strong refs → ~LoadedGLTF::clearAll() runs
     }
+#endif
 }
 
 void SceneManager::setSunlightDirection(const glm::vec3& dir)
 {
     const float len2 = glm::length2(dir);
-    const glm::vec3 normalized = (len2 > 1.0e-8f)
-                                     ? (dir * (1.0f / std::sqrt(len2)))
-                                     : glm::vec3(0.0f, -1.0f, 0.0f);
-    sceneData.sunlightDirection = glm::vec4(normalized, sceneData.sunlightDirection.w);
+    _sunlight_direction = (len2 > 1.0e-8f)
+                              ? (dir * (1.0f / std::sqrt(len2)))
+                              : glm::vec3(0.0f, -1.0f, 0.0f);
+    sceneData.sunlightDirection = glm::vec4(_sunlight_direction, sceneData.sunlightDirection.w);
 }
 
 glm::vec3 SceneManager::getSunlightDirection() const
 {
-    return glm::vec3(sceneData.sunlightDirection);
+    return _sunlight_direction;
 }
 
 void SceneManager::setSunlightColor(const glm::vec3& color, float intensity)
 {
-    sceneData.sunlightColor = glm::vec4(color, intensity);
+    _sunlight_color = glm::vec4(color, intensity);
+    sceneData.sunlightColor = _sunlight_color;
 }
 
 glm::vec3 SceneManager::getSunlightColor() const
 {
-    return glm::vec3(sceneData.sunlightColor);
+    return glm::vec3(_sunlight_color);
 }
 
 float SceneManager::getSunlightIntensity() const
 {
-    return sceneData.sunlightColor.w;
+    return _sunlight_color.w;
 }

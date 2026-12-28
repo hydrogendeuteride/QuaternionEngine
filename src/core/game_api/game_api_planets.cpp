@@ -34,6 +34,12 @@ bool Engine::add_planet_sphere(const PlanetSphere &planet)
     info.roughness = planet.roughness;
     info.sectors = planet.sectors;
     info.stacks = planet.stacks;
+    info.distance_lod = planet.distance_lod;
+    info.rings = planet.rings;
+    info.shape = planet.shape;
+    info.optics = planet.optics;
+    info.spin_axis = planet.spin_axis;
+    info.spin_angle_rad = planet.spin_angle_rad;
 
     return planets->create_mesh_planet(info) != nullptr;
 }
@@ -52,14 +58,23 @@ bool Engine::add_planet_terrain(const PlanetTerrain &planet)
     }
 
     PlanetSystem::TerrainPlanetCreateInfo info{};
+    info.stream_height = planet.stream_height;
     info.name = planet.name;
     info.center_world = WorldVec3(planet.center);
     info.radius_m = planet.radius_m;
     info.visible = planet.visible;
+    info.distance_lod = planet.distance_lod;
+    info.rings = planet.rings;
+    info.shape = planet.shape;
+    info.optics = planet.optics;
+    info.spin_axis = planet.spin_axis;
+    info.spin_angle_rad = planet.spin_angle_rad;
     info.base_color = planet.base_color;
     info.metallic = planet.metallic;
     info.roughness = planet.roughness;
     info.albedo_dir = planet.albedo_dir;
+    info.albedo_preview_dir = planet.albedo_preview_dir;
+    info.cloud_deck = planet.cloud_deck;
     info.height_dir = planet.height_dir;
     info.height_max_m = planet.height_max_m;
     info.height_offset_m = planet.height_offset_m;
@@ -73,8 +88,13 @@ bool Engine::add_planet_terrain(const PlanetTerrain &planet)
     info.emission_dir = planet.emission_dir;
     info.emission_factor = planet.emission_factor;
     info.specular_dir = planet.specular_dir;
+    info.bathymetry_path = planet.bathymetry_path;
     info.specular_strength = planet.specular_strength;
     info.specular_roughness = planet.specular_roughness;
+    info.rock_detail = planet.rock_detail;
+    info.relief_scale_m = planet.relief_scale_m;
+    info.relief_strength = planet.relief_strength;
+    info.plain_roughness_strength = planet.plain_roughness_strength;
 
     return planets->create_terrain_planet(info) != nullptr;
 }
@@ -125,7 +145,7 @@ bool Engine::get_planet(const std::string &name, PlanetInfo &out) const
         if (b.name == name)
         {
             out.name = b.name;
-            out.center = glm::dvec3(b.center_world);
+            out.center = glm::dvec3(b.center_world());
             out.radius_m = b.radius_m;
             out.visible = b.visible;
             out.terrain = b.terrain;
@@ -170,10 +190,30 @@ bool Engine::get_planet(size_t index, PlanetInfo &out) const
 
     const PlanetSystem::PlanetBody &b = bodies[index];
     out.name = b.name;
-    out.center = glm::dvec3(b.center_world);
+    out.center = glm::dvec3(b.center_world());
     out.radius_m = b.radius_m;
     out.visible = b.visible;
     out.terrain = b.terrain;
+    return true;
+}
+
+void Engine::set_host_star(const std::string &name, const std::string &star, double temperature_k)
+{
+    auto *planets = _engine && _engine->_sceneManager ? _engine->_sceneManager->get_planet_system() : nullptr;
+    if (auto *body = planets ? planets->find_body_by_name(name) : nullptr)
+    {
+        body->host_star = star;
+        body->stellar = (name == star);
+        if (body->stellar) body->set_temperature(temperature_k);
+    }
+}
+
+bool Engine::set_planet_position(const std::string &name, const StellarPosition &position)
+{
+    auto *planets = _engine && _engine->_sceneManager ? _engine->_sceneManager->get_planet_system() : nullptr;
+    auto *body = planets ? planets->find_body_by_name(name) : nullptr;
+    if (!body) return false;
+    body->position = position;
     return true;
 }
 
@@ -186,6 +226,17 @@ bool Engine::set_planet_center(const std::string &name, const glm::dvec3 &center
 
     PlanetSystem *planets = _engine->_sceneManager->get_planet_system();
     return planets ? planets->set_planet_center(name, WorldVec3(center)) : false;
+}
+
+bool Engine::set_planet_spin(const std::string &name, double angle_rad)
+{
+    if (!_engine || !_engine->_sceneManager)
+    {
+        return false;
+    }
+
+    PlanetSystem *planets = _engine->_sceneManager->get_planet_system();
+    return planets && planets->set_planet_spin(name, angle_rad);
 }
 
 bool Engine::set_planet_radius(const std::string &name, double radius_m)
@@ -412,7 +463,7 @@ double Engine::sample_planet_terrain_height(const std::string &name, const glm::
 void Engine::set_atmosphere_enabled(bool enabled)
 {
     if (!_engine || !_engine->_context) return;
-    _engine->_context->enableAtmosphere = enabled;
+    _engine->_context->enableAtmosphere = enabled && _engine->_context->renderer.atmosphere;
 }
 
 bool Engine::get_atmosphere_enabled() const
@@ -432,10 +483,14 @@ void Engine::set_atmosphere_settings(const AtmosphereSettings &settings)
     dst.mieScaleHeightM = settings.mieScaleHeightM;
     dst.rayleighScattering = settings.rayleighScattering;
     dst.mieScattering = settings.mieScattering;
+    dst.detachedHaze = settings.detachedHaze;
+    dst.diffuseSky = settings.diffuseSky;
     dst.absorptionColor = settings.absorptionColor;
     dst.absorptionStrength = settings.absorptionStrength;
     dst.mieG = settings.mieG;
+    dst.mieBlueG = settings.mieBlueG;
     dst.intensity = settings.intensity;
+    dst.twilightGlowScale = settings.twilightGlowScale;
     dst.sunDiskIntensity = settings.sunDiskIntensity;
     dst.sunHaloIntensity = settings.sunHaloIntensity;
     dst.sunHaloRadiusDeg = settings.sunHaloRadiusDeg;
@@ -463,10 +518,14 @@ AtmosphereSettings Engine::get_atmosphere_settings() const
     out.mieScaleHeightM = src.mieScaleHeightM;
     out.rayleighScattering = src.rayleighScattering;
     out.mieScattering = src.mieScattering;
+    out.detachedHaze = src.detachedHaze;
+    out.diffuseSky = src.diffuseSky;
     out.absorptionColor = src.absorptionColor;
     out.absorptionStrength = src.absorptionStrength;
     out.mieG = src.mieG;
+    out.mieBlueG = src.mieBlueG;
     out.intensity = src.intensity;
+    out.twilightGlowScale = src.twilightGlowScale;
     out.sunDiskIntensity = src.sunDiskIntensity;
     out.sunHaloIntensity = src.sunHaloIntensity;
     out.sunHaloRadiusDeg = src.sunHaloRadiusDeg;
@@ -498,7 +557,7 @@ void Engine::reset_atmosphere_to_earth()
 void Engine::set_planet_clouds_enabled(bool enabled)
 {
     if (!_engine || !_engine->_context) return;
-    _engine->_context->enablePlanetClouds = enabled;
+    _engine->_context->enablePlanetClouds = enabled && _engine->_context->renderer.atmosphere;
 }
 
 bool Engine::get_planet_clouds_enabled() const
@@ -512,11 +571,15 @@ void Engine::set_planet_clouds_settings(const PlanetCloudSettings &settings)
     if (!_engine || !_engine->_context) return;
 
     ::PlanetCloudSettings &dst = _engine->_context->planetClouds;
+    dst.bakedCloudDeck = settings.bakedCloudDeck;
+    dst.zonalBands = settings.zonalBands;
     dst.baseHeightM = settings.baseHeightM;
     dst.thicknessM = settings.thicknessM;
     dst.densityScale = settings.densityScale;
+    dst.extinction = settings.extinction;
     dst.color = settings.color;
     dst.coverage = settings.coverage;
+    dst.typeBias = std::clamp(settings.typeBias, 0.0f, 1.0f);
     dst.overlayTexturePath = settings.overlayTexturePath;
     dst.noiseTexturePath = settings.noiseTexturePath;
     dst.noiseTexture3DPath = settings.noiseTexture3DPath;
@@ -526,9 +589,16 @@ void Engine::set_planet_clouds_settings(const PlanetCloudSettings &settings)
     dst.detailScale = settings.detailScale;
     dst.noiseBlend = settings.noiseBlend;
     dst.detailErode = settings.detailErode;
+    dst.weatherEvolutionPeriodS = settings.weatherEvolutionPeriodS;
+    dst.detailEvolutionPeriodS = settings.detailEvolutionPeriodS;
     dst.windSpeed = settings.windSpeed;
     dst.windAngleRad = settings.windAngleRad;
     dst.cloudSteps = settings.cloudSteps;
+    dst.resolutionDiv = settings.resolutionDiv;
+    dst.shadowsEnabled = settings.shadowsEnabled;
+    dst.shadowStrength = settings.shadowStrength;
+    dst.shadowExtentM = settings.shadowExtentM;
+    dst.shadowSteps = settings.shadowSteps;
 }
 
 PlanetCloudSettings Engine::get_planet_clouds_settings() const
@@ -537,11 +607,15 @@ PlanetCloudSettings Engine::get_planet_clouds_settings() const
     if (!_engine || !_engine->_context) return out;
 
     const ::PlanetCloudSettings &src = _engine->_context->planetClouds;
+    out.bakedCloudDeck = src.bakedCloudDeck;
+    out.zonalBands = src.zonalBands;
     out.baseHeightM = src.baseHeightM;
     out.thicknessM = src.thicknessM;
     out.densityScale = src.densityScale;
+    out.extinction = src.extinction;
     out.color = src.color;
     out.coverage = src.coverage;
+    out.typeBias = src.typeBias;
     out.overlayTexturePath = src.overlayTexturePath;
     out.noiseTexturePath = src.noiseTexturePath;
     out.noiseTexture3DPath = src.noiseTexture3DPath;
@@ -551,9 +625,16 @@ PlanetCloudSettings Engine::get_planet_clouds_settings() const
     out.detailScale = src.detailScale;
     out.noiseBlend = src.noiseBlend;
     out.detailErode = src.detailErode;
+    out.weatherEvolutionPeriodS = src.weatherEvolutionPeriodS;
+    out.detailEvolutionPeriodS = src.detailEvolutionPeriodS;
     out.windSpeed = src.windSpeed;
     out.windAngleRad = src.windAngleRad;
     out.cloudSteps = src.cloudSteps;
+    out.resolutionDiv = src.resolutionDiv;
+    out.shadowsEnabled = src.shadowsEnabled;
+    out.shadowStrength = src.shadowStrength;
+    out.shadowExtentM = src.shadowExtentM;
+    out.shadowSteps = src.shadowSteps;
     return out;
 }
 

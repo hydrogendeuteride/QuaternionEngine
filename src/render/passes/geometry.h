@@ -25,6 +25,8 @@ public:
 private:
     EngineContext *_context = nullptr;
 
+    void init_cloud_decks();
+    void draw_cloud_decks(VkCommandBuffer cmd, EngineContext &ctx, VkDescriptorSet scene_set) const;
     void draw_geometry(VkCommandBuffer cmd,
                        EngineContext *context,
                        const class RGPassResources &resources,

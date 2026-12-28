@@ -67,6 +67,7 @@ bool Engine::get_particle_system(uint32_t id, ParticleSystem& out) const
             out.params.spawnRadius = p.spawn_radius;
             out.params.emitterDirLocal = p.emitter_dir_local;
             out.params.coneAngleDegrees = p.cone_angle_degrees;
+            out.params.motionDeltaLocal = p.motion_delta_local;
             out.params.minSpeed = p.min_speed;
             out.params.maxSpeed = p.max_speed;
             out.params.minLife = p.min_life;
@@ -104,6 +105,9 @@ bool Engine::set_particle_system(uint32_t id, const ParticleSystem& system)
     {
         if (sys.id == id)
         {
+            const bool flipbook_changed = sys.flipbook_texture != system.flipbookTexture;
+            const bool noise_changed = sys.noise_texture != system.noiseTexture;
+
             sys.enabled = system.enabled;
             sys.reset = system.reset;
             sys.blend = static_cast<ParticlePass::BlendMode>(system.blendMode);
@@ -116,6 +120,7 @@ bool Engine::set_particle_system(uint32_t id, const ParticleSystem& system)
             p.spawn_radius = system.params.spawnRadius;
             p.emitter_dir_local = system.params.emitterDirLocal;
             p.cone_angle_degrees = system.params.coneAngleDegrees;
+            p.motion_delta_local = system.params.motionDeltaLocal;
             p.min_speed = system.params.minSpeed;
             p.max_speed = system.params.maxSpeed;
             p.min_life = system.params.minLife;
@@ -135,11 +140,11 @@ bool Engine::set_particle_system(uint32_t id, const ParticleSystem& system)
             p.noise_scroll = system.params.noiseScroll;
 
             // Preload textures if changed
-            if (!sys.flipbook_texture.empty())
+            if (flipbook_changed && !sys.flipbook_texture.empty())
             {
                 particlePass->preload_vfx_texture(sys.flipbook_texture);
             }
-            if (!sys.noise_texture.empty())
+            if (noise_changed && !sys.noise_texture.empty())
             {
                 particlePass->preload_vfx_texture(sys.noise_texture);
             }

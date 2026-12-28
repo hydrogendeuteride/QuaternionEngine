@@ -75,7 +75,7 @@ void RayTracingManager::flushPendingDeletes()
 {
     if (_pendingBlasDestroy.empty()) return;
 
-    Logger::info("[RT] flushPendingDeletes: destroying {} BLAS handles", _pendingBlasDestroy.size());
+    Logger::debug("[RT] flushPendingDeletes: destroying {} BLAS handles", _pendingBlasDestroy.size());
     VkDevice dv = _device->device();
     for (auto &as : _pendingBlasDestroy)
     {
@@ -107,8 +107,8 @@ AccelStructureHandle RayTracingManager::getOrBuildBLAS(const std::shared_ptr<Mes
     // If a BLAS is already cached (even an empty sentinel), return it directly.
     if (auto it = _blasByMesh.find(key); it != _blasByMesh.end())
     {
-        Logger::info("[RT] getOrBuildBLAS reuse by mesh mesh='{}' handle={}", mesh->name,
-                     static_cast<const void *>(it->second.handle));
+        Logger::debug("[RT] getOrBuildBLAS reuse by mesh mesh='{}' handle={}", mesh->name,
+                      static_cast<const void *>(it->second.handle));
         return it->second;
     }
 
@@ -116,7 +116,7 @@ AccelStructureHandle RayTracingManager::getOrBuildBLAS(const std::shared_ptr<Mes
     // another job; simply report "not ready yet".
     if (_blasPendingMeshes.find(key) != _blasPendingMeshes.end())
     {
-        Logger::info("[RT] getOrBuildBLAS pending build mesh='{}'", mesh->name);
+        Logger::debug("[RT] getOrBuildBLAS pending build mesh='{}'", mesh->name);
         return {};
     }
 
@@ -124,11 +124,11 @@ AccelStructureHandle RayTracingManager::getOrBuildBLAS(const std::shared_ptr<Mes
     // before queuing a BLAS that will read from those GPU buffers.
     if (_resources && _resources->deferred_uploads() && _resources->has_pending_uploads())
     {
-        Logger::info("[RT] getOrBuildBLAS: flushing pending resource uploads before queuing BLAS build");
+        Logger::debug("[RT] getOrBuildBLAS: flushing pending resource uploads before queuing BLAS build");
         _resources->process_queued_uploads_immediate();
     }
 
-    Logger::info("[RT] getOrBuildBLAS queue build mesh='{}'", mesh->name);
+    Logger::debug("[RT] getOrBuildBLAS queue build mesh='{}'", mesh->name);
     _blasPendingMeshes.insert(key);
     _blasBuildQueue.push_back(PendingBlasBuild{key});
 
@@ -145,7 +145,7 @@ AccelStructureHandle RayTracingManager::buildBlasForMesh(const MeshAsset *mesh)
     // before building a BLAS that reads from those GPU buffers.
     if (_resources->deferred_uploads() && _resources->has_pending_uploads())
     {
-        Logger::info("[RT] buildBlasForMesh: flushing pending resource uploads before BLAS build");
+        Logger::debug("[RT] buildBlasForMesh: flushing pending resource uploads before BLAS build");
         _resources->process_queued_uploads_immediate();
     }
 
@@ -159,8 +159,8 @@ AccelStructureHandle RayTracingManager::buildBlasForMesh(const MeshAsset *mesh)
     VkDeviceAddress iaddr = mesh->meshBuffers.indexBufferAddress;
     const uint32_t vcount = mesh->meshBuffers.vertexCount;
 
-    Logger::info("[RT] buildBlasForMesh mesh='{}' surfaces={} vcount={}", mesh->name,
-                 mesh->surfaces.size(), vcount);
+    Logger::debug("[RT] buildBlasForMesh mesh='{}' surfaces={} vcount={}", mesh->name,
+                  mesh->surfaces.size(), vcount);
 
     for (const auto &s: mesh->surfaces)
     {
@@ -198,7 +198,7 @@ AccelStructureHandle RayTracingManager::buildBlasForMesh(const MeshAsset *mesh)
     // If no valid geometries, record an empty sentinel to avoid re-queuing.
     if (geoms.empty())
     {
-        Logger::info("[RT] buildBlasForMesh: mesh='{}' has no primitives; skipping BLAS", mesh->name);
+        Logger::debug("[RT] buildBlasForMesh: mesh='{}' has no primitives; skipping BLAS", mesh->name);
         _blasByMesh.emplace(mesh, AccelStructureHandle{});
         return {};
     }
@@ -221,7 +221,8 @@ AccelStructureHandle RayTracingManager::buildBlasForMesh(const MeshAsset *mesh)
 
     // allocate AS storage and scratch
     AccelStructureHandle blas{};
-    blas.storage = _resources->create_buffer(sizes.accelerationStructureSize,
+    blas.size = sizes.accelerationStructureSize;
+    blas.storage = _resources->create_buffer(blas.size,
                                              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
                                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                              VMA_MEMORY_USAGE_GPU_ONLY);
@@ -229,7 +230,7 @@ AccelStructureHandle RayTracingManager::buildBlasForMesh(const MeshAsset *mesh)
     VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
     asci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
     asci.buffer = blas.storage.buffer;
-    asci.size = sizes.accelerationStructureSize;
+    asci.size = blas.size;
     VK_CHECK(_vkCreateAccelerationStructureKHR(_device->device(), &asci, nullptr, &blas.handle));
 
     // Allocate scratch with padding to satisfy alignment requirements
@@ -249,12 +250,12 @@ AccelStructureHandle RayTracingManager::buildBlasForMesh(const MeshAsset *mesh)
     const VkAccelerationStructureBuildRangeInfoKHR* pRange = ranges.data();
     _resources->immediate_submit([&](VkCommandBuffer cmd) {
         // ppBuildRangeInfos is an array of infoCount pointers; we have 1 build info
-        Logger::info("[RT] building BLAS for mesh='{}' geoms={} primsTotal={} storageSize={} scratchSize={}",
-                     mesh->name,
-                     geoms.size(),
-                     maxPrim.empty() ? 0u : std::accumulate(maxPrim.begin(), maxPrim.end(), 0u),
-                     sizes.accelerationStructureSize,
-                     sizes.buildScratchSize);
+        Logger::debug("[RT] building BLAS for mesh='{}' geoms={} primsTotal={} storageSize={} scratchSize={}",
+                      mesh->name,
+                      geoms.size(),
+                      maxPrim.empty() ? 0u : std::accumulate(maxPrim.begin(), maxPrim.end(), 0u),
+                      sizes.accelerationStructureSize,
+                      sizes.buildScratchSize);
         _vkCmdBuildAccelerationStructuresKHR(cmd, 1, &buildInfo, &pRange);
     });
 
@@ -312,7 +313,7 @@ void RayTracingManager::pumpBlasBuilds(uint32_t max_builds_per_frame)
 
 void RayTracingManager::ensureTlasStorage(VkDeviceSize requiredASSize, VkDeviceSize /*requiredScratch*/, DeletionQueue& dq)
 {
-    const VkDeviceSize current_size = _tlas.storage.info.size;
+    const VkDeviceSize current_size = _tlas.size;
     const bool has_tlas = (_tlas.handle || _tlas.storage.buffer);
 
     // Keep the existing TLAS allocation when it is already large enough.
@@ -328,7 +329,7 @@ void RayTracingManager::ensureTlasStorage(VkDeviceSize requiredASSize, VkDeviceS
     {
         AccelStructureHandle old = _tlas;
         Logger::debug("[RT] ensureTlasStorage: growing TLAS {} -> {} (destroy old handle={} buffer={})",
-                      old.storage.info.size,
+                      old.size,
                       requiredASSize,
                       static_cast<const void *>(old.handle),
                       static_cast<const void *>(old.storage.buffer));
@@ -340,7 +341,8 @@ void RayTracingManager::ensureTlasStorage(VkDeviceSize requiredASSize, VkDeviceS
         });
         _tlas = {};
     }
-    _tlas.storage = _resources->create_buffer(requiredASSize,
+    _tlas.size = requiredASSize;
+    _tlas.storage = _resources->create_buffer(_tlas.size,
                                               VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
                                               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                               VMA_MEMORY_USAGE_GPU_ONLY);
@@ -348,13 +350,13 @@ void RayTracingManager::ensureTlasStorage(VkDeviceSize requiredASSize, VkDeviceS
     VkAccelerationStructureCreateInfoKHR asci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
     asci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
     asci.buffer = _tlas.storage.buffer;
-    asci.size = requiredASSize;
+    asci.size = _tlas.size;
     VK_CHECK(_vkCreateAccelerationStructureKHR(_device->device(), &asci, nullptr, &_tlas.handle));
 
     Logger::debug("[RT] ensureTlasStorage: created TLAS handle={} buffer={} size={}",
                   static_cast<const void *>(_tlas.handle),
                   static_cast<const void *>(_tlas.storage.buffer),
-                  requiredASSize);
+                  _tlas.size);
 }
 
 VkAccelerationStructureKHR RayTracingManager::buildTLASFromDrawContext(const DrawContext &dc, DeletionQueue& dq)

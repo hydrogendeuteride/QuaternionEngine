@@ -4,6 +4,7 @@
 #include <core/util/initializers.h>
 
 
+#include "core/assets/manager.h"
 #include "core/device/device.h"
 #include "core/device/resource.h"
 #include "core/frame/resources.h"
@@ -203,7 +204,7 @@ void ComputeManager::dispatch(VkCommandBuffer cmd, const std::string &pipelineNa
 
     if (!dispatchInfo.bindings.empty())
     {
-        VkDescriptorSet descriptorSet = allocateDescriptorSet(pipeline, dispatchInfo.bindings);
+        VkDescriptorSet descriptorSet = allocateDescriptorSet(cmd, pipeline);
         updateDescriptorSet(descriptorSet, dispatchInfo.bindings);
 
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.getLayout(),
@@ -418,7 +419,7 @@ void ComputeManager::clearImage(VkCommandBuffer cmd, VkImageView imageView, cons
     if (!hasPipeline("clear_image"))
     {
         ComputePipelineCreateInfo createInfo;
-        createInfo.shaderPath = "../shaders/clear_image.comp.spv";
+        createInfo.shaderPath = context->getAssets()->shaderPath("compute/clear_image.comp.spv");
         createInfo.descriptorTypes = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
         createInfo.pushConstantSize = sizeof(glm::vec4);
         registerPipeline("clear_image", createInfo);
@@ -442,7 +443,7 @@ void ComputeManager::copyBuffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
     if (!hasPipeline("copy_buffer"))
     {
         ComputePipelineCreateInfo createInfo;
-        createInfo.shaderPath = "../shaders/copy_buffer.comp.spv";
+        createInfo.shaderPath = context->getAssets()->shaderPath("compute/copy_buffer.comp.spv");
         createInfo.descriptorTypes = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         createInfo.pushConstantSize = sizeof(uint32_t) * 3;
         registerPipeline("copy_buffer", createInfo);
@@ -465,6 +466,15 @@ void ComputeManager::copyBuffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
 
 bool ComputeManager::createPipeline(const std::string &name, const ComputePipelineCreateInfo &createInfo)
 {
+    auto pipeline = buildPipeline(createInfo);
+    if (!pipeline.isValid())
+        return false;
+    pipelines.emplace(name, std::move(pipeline));
+    return true;
+}
+
+ComputePipeline ComputeManager::buildPipeline(const ComputePipelineCreateInfo &createInfo)
+{
     ComputePipeline computePipeline;
     computePipeline.device = context->getDevice()->device();
 
@@ -472,7 +482,7 @@ bool ComputeManager::createPipeline(const std::string &name, const ComputePipeli
     if (!vkutil::load_shader_module(createInfo.shaderPath.c_str(), context->getDevice()->device(), &shaderModule))
     {
         Logger::error("Failed to load compute shader: {}", createInfo.shaderPath);
-        return false;
+        return {};
     }
 
     if (!createInfo.descriptorTypes.empty())
@@ -543,20 +553,20 @@ bool ComputeManager::createPipeline(const std::string &name, const ComputePipeli
 
     vkDestroyShaderModule(context->getDevice()->device(), shaderModule, nullptr);
 
-    pipelines[name] = std::move(computePipeline);
-
-    return true;
+    return computePipeline;
 }
 
-VkDescriptorSet ComputeManager::allocateDescriptorSet(const ComputePipeline &pipeline,
-                                                      const std::vector<ComputeBinding> & /*bindings*/)
+VkDescriptorSet ComputeManager::allocateDescriptorSet(VkCommandBuffer cmd, const ComputePipeline &pipeline)
 {
     if (pipeline.descriptorLayout == VK_NULL_HANDLE)
     {
         return VK_NULL_HANDLE;
     }
 
-    return descriptorAllocator.allocate(context->getDevice()->device(), pipeline.descriptorLayout);
+    // The runtime resets this pool only after the frame fence signals.
+    auto *frame = context->currentFrame;
+    auto &allocator = frame && frame->_mainCommandBuffer == cmd ? frame->_frameDescriptors : descriptorAllocator;
+    return allocator.allocate(context->getDevice()->device(), pipeline.descriptorLayout);
 }
 
 void ComputeManager::updateDescriptorSet(VkDescriptorSet descriptorSet, const std::vector<ComputeBinding> &bindings)

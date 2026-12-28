@@ -2,11 +2,14 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 #include <core/types.h>
 #include <core/world.h>
 #include <core/descriptor/descriptors.h>
 #include <core/config.h>
+#include "scene/planet/planet_haze.h"
 // Avoid including vk_scene.h here to prevent cycles
 
 struct EngineStats
@@ -27,6 +30,7 @@ class SceneManager;
 struct MeshAsset;
 struct DrawContext;
 struct GPUSceneData;
+struct DescriptorWriter;
 class ComputeManager;
 class PipelineManager;
 struct FrameResources;
@@ -46,7 +50,8 @@ namespace Physics {
 
 struct ShadowSettings
 {
-    // 0 = Clipmap only, 1 = Clipmap + RT assist, 2 = RT only
+    // 0 = CSM only, 1 = CSM + RT assist, 2 = RT only.
+    // The API enum keeps the historical Clipmap names for compatibility.
     // Default to non-RT for broader driver compatibility; RT can be enabled at runtime.
     uint32_t mode = 0;
     // Global enable/disable for all shadowing (raster + RT).
@@ -55,7 +60,7 @@ struct ShadowSettings
     // Raises the darkest parts of CSM / RT / planet shadows so fully-shadowed areas
     // are not pitch black. 0 = original behavior (full dark), 0.2 = keep 20% light.
     float shadowMinVisibility = 0.0f;
-    // Shadow map resolution (square) used for raster clipmap cascades and stabilization (texel snapping).
+    // Shadow map resolution (square) used for raster CSM cascades and stabilization (texel snapping).
     // Changing this at runtime is supported; it affects transient RenderGraph images and light-space snapping.
     uint32_t shadowMapResolution = kShadowMapResolution;
     bool hybridRayQueryEnabled = false;   // derived convenience: (mode != 0)
@@ -64,7 +69,7 @@ struct ShadowSettings
 
     // Punctual (point/spot) shadow mode:
     // 0 = Off, 1 = Shadow map only, 2 = RT only, 3 = Shadow map + RT assist (hybrid)
-    uint32_t punctualMode = 3;
+    uint32_t punctualMode = 1;
     // Raster shadow-map budgets.
     uint32_t maxShadowedSpotLights = 6;
     uint32_t maxShadowedPointLights = 2;
@@ -147,7 +152,8 @@ struct RocketPlumeSettings
     bool enabled = false;
 
     // World -> plume local transform. Expected to be a rigid transform for best results.
-    glm::mat4 worldToPlume{1.0f};
+    // Kept in double precision until the renderer applies the floating origin.
+    glm::dmat4 worldToPlume{1.0};
 
     // Shape
     float length = 20.0f;              // plume length along +Z (units)
@@ -171,9 +177,16 @@ struct RocketPlumeSettings
     float noiseScale = 1.8f;
     float noiseSpeed = 1.2f;
 
+    // Outer shear layer
+    float sheathStrength = 0.35f;
+    float sheathRadius = 0.78f;        // normalized plume radius
+    float sheathWidth = 0.12f;         // normalized plume radius
+
     // Shock diamonds (0 disables)
     float shockStrength = 0.0f;
     float shockFrequency = 10.0f;      // cycles along length (approx)
+    float shockWidth = 0.08f;          // normalized plume radius
+    float shockDecay = 2.5f;           // axial exponential falloff
 
     // Optional absorption (vacuum default: 0)
     float softAbsorption = 0.0f;
@@ -195,6 +208,8 @@ struct AtmosphereSettings
     // Scattering coefficients (1/m). Earth-ish defaults.
     glm::vec3 rayleighScattering = glm::vec3(5.802e-6f, 13.558e-6f, 33.1e-6f);
     glm::vec3 mieScattering = glm::vec3(21.0e-6f);
+    PlanetHazeLayer detachedHaze{};
+    float diffuseSky{0.0f};
 
     // Colored absorption/extinction coefficient (1/m).
     // Final absorption used by the shader: betaA = absorptionColor * absorptionStrength.
@@ -205,9 +220,11 @@ struct AtmosphereSettings
 
     // Henyey-Greenstein phase g (forward scattering).
     float mieG = 0.76f;
+    std::optional<float> mieBlueG;
 
     // Artistic controls.
     float intensity = 1.0f;
+    float twilightGlowScale = 1.0f;
     float sunDiskIntensity = 1.0f;
 
     // Sun glare controls (applied by SunDiskPass; independent of atmosphere scattering).
@@ -237,25 +254,33 @@ struct AtmosphereSettings
 
 struct PlanetCloudSettings
 {
+    bool bakedCloudDeck = false; // The distant albedo already contains the cloud pattern.
+    bool zonalBands = false;
     // Base height above planet radius (meters).
-    float baseHeightM = 2000.0f;
+    float baseHeightM = 1500.0f;
 
     // Thickness of the cloud layer (meters).
-    float thicknessM = 8000.0f;
+    float thicknessM = 10000.0f;
 
     // Density scale (unitless). Higher = thicker clouds.
-    float densityScale = 1.0f;
+    float densityScale = 0.85f;
+
+    // Beer-Lambert extinction coefficient (1/m), independent from shape density.
+    float extinction = 1.8e-4f;
 
     // Cloud lighting tint.
-    glm::vec3 color = glm::vec3(1.0f);
+    glm::vec3 color = glm::vec3(0.96f, 0.98f, 1.0f);
 
     // Coverage threshold (0..1). Higher = emptier.
-    float coverage = 0.45f;
+    float coverage = 0.30f;
+
+    // Bias for the weather texture's type field: 0 = stratus, 0.5 = neutral, 1 = towering.
+    float typeBias = 0.45f;
 
     // Relative to assets/ (KTX2 recommended). Macro cloud/weather map wrapped over the sphere.
-    std::string overlayTexturePath = "planets/earth/cloud/earth_clouds_8k_bc4.ktx2";
+    std::string overlayTexturePath = "planets/earth/cloud/fair_clouds_8k_coverage_bc4.ktx2";
 
-    // Relative to assets/ (KTX2 recommended). Tileable noise reused for weather modulation and internal breakup.
+    // Relative to assets/. BC5: R = weather modulation, G = independent cloud type.
     std::string noiseTexturePath = "vfx/cloud_weather_perlin_512.ktx2";
 
     // Optional GPU-ready 3D KTX2 noise for seam-free internal cloud breakup.
@@ -265,27 +290,38 @@ struct PlanetCloudSettings
     float overlayRotationRad = 0.0f;
 
     // Flip the overlay V coordinate (useful if the source texture is upside-down).
-    bool overlayFlipV = false;
+    bool overlayFlipV = true;
 
     // Macro weather frequency and internal detail controls.
-    float noiseScale = 1.5f;
-    float detailScale = 12.0f;
-    float noiseBlend = 0.65f;     // 0..1 weather-field influence from the noise texture
-    float detailErode = 0.75f;    // 0..1 strength of height-aware internal erosion
+    float noiseScale = 1.0f;
+    float detailScale = 12.0f;    // frequency multiplier; 12 maps to 480/120/40 km feature bands
+    float noiseBlend = 0.35f;     // 0..1 weather-field influence from the noise texture
+    float detailErode = 0.60f;    // 0..1 strength of height-aware internal erosion
+
+    // Shape evolution periods (seconds). Set to 0 to disable each layer.
+    float weatherEvolutionPeriodS = 1800.0f;
+    float detailEvolutionPeriodS = 480.0f;
 
     // Wind speed along cloud layer (m/s).
-    float windSpeed = 0.0f;
-    float windAngleRad = 0.0f;
+    float windSpeed = 12.0f;
+    float windAngleRad = glm::radians(25.0f);
 
-    // Cloud raymarch steps inside the shell.
-    int cloudSteps = 32;
+    // Maximum cloud raymarch steps inside the shell (resolution/distance adaptive).
+    int cloudSteps = 24;
+
+    // Cloud buffer resolution divisor: 1 = full, 2 = half, 4 = quarter.
+    int resolutionDiv = 2;
+
+    bool shadowsEnabled = false;
+    float shadowStrength = 1.25f; // 1 = original attenuation; above 1 emphasizes shadows
+    float shadowExtentM = 131072.0f; // half extent of the local shadow map
+    int shadowSteps = 8;
 };
 
 class EngineContext
 {
 public:
     static constexpr uint32_t MAX_VOXEL_VOLUMES = 4;
-    static constexpr uint32_t MAX_ROCKET_PLUMES = 16;
 
     // Owned shared resources
     std::shared_ptr<DeviceManager> device;
@@ -338,6 +374,8 @@ public:
     AssetManager* assets = nullptr;              // non-owning pointer to central AssetManager
 
     // Runtime settings visible to passes/shaders
+    RendererConfig renderer{};
+    VkImageView emptyRingView = VK_NULL_HANDLE;
     ShadowSettings shadowSettings{};
     bool enableSSR = false;                      // optional screen-space reflections toggle
     // Reflection mode for SSR/RT reflections; encoded into sceneData.rtOptions.w
@@ -347,10 +385,13 @@ public:
     bool enableVolumetrics = false;              // optional voxel volumetrics toggle (cloud/smoke/flame)
     std::array<VoxelVolumeSettings, MAX_VOXEL_VOLUMES> voxelVolumes{};
 
+    bool plainBackground = false;
+    glm::vec3 backgroundColor{0.008f};
+
     bool enableRocketPlumes = false;             // optional analytic rocket plume raymarch pass
-    int rocketPlumeSteps = 96;                   // global raymarch steps for plume rendering
+    int rocketPlumeSteps = 64;                   // maximum axial raymarch steps for plume rendering
     std::string rocketPlumeNoiseTexturePath{"vfx/simplex.ktx2"}; // relative to assets/
-    std::array<RocketPlumeSettings, MAX_ROCKET_PLUMES> rocketPlumes{};
+    std::vector<RocketPlumeSettings> rocketPlumes{16}; // initial slots; grows through GameAPI
 
     bool enableAtmosphere = false;               // optional atmosphere scattering toggle
     AtmosphereSettings atmosphere{};
@@ -391,6 +432,9 @@ public:
     // Per-frame cached GPUSceneData buffer + descriptor (lazily created, reusable by any pass).
     // Call getOrCreateSceneDataDescriptor() to obtain a valid set=0 descriptor for the current frame.
     VkDescriptorSet getOrCreateSceneDataDescriptor();
+    // Writes the set=0 textures shared by every scene-data descriptor (planet ring profiles).
+    // Call on any set allocated from gpuSceneDataLayout() before update_set().
+    void writeSceneTextures(DescriptorWriter &writer) const;
 
 private:
     VkDescriptorSet _cachedSceneDataSet = VK_NULL_HANDLE;

@@ -11,7 +11,6 @@ class DeviceManager;
 struct FrameResources
 {
     VkSemaphore _swapchainSemaphore = VK_NULL_HANDLE;
-    VkSemaphore _renderSemaphore = VK_NULL_HANDLE;
     VkFence _renderFence = VK_NULL_HANDLE;
 
     VkCommandPool _commandPool = VK_NULL_HANDLE;

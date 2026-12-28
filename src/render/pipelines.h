@@ -48,6 +48,9 @@ public:
 
     void enable_blending_alphablend();
 
+    // src * 1 + dst * (1 - src.a): rgb is already weighted by coverage.
+    void enable_blending_premultiplied();
+
     void set_color_write_mask(VkColorComponentFlags mask);
 
     void set_color_attachment_format(VkFormat format);

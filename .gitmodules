@@ -29,3 +29,7 @@
 [submodule "third_party/tomlplusplus"]
 	path = third_party/tomlplusplus
 	url = https://github.com/marzer/tomlplusplus
+[submodule "third_party/imgui"]
+	path = third_party/imgui
+	url = https://github.com/hydrogendeuteride/imgui.git
+	branch = vulkan-engine

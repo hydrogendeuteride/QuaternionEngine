@@ -147,9 +147,23 @@ bool Engine::set_gltf_instance_transform(const std::string& name, const Transfor
 {
     return _engine->_sceneManager
            ? _engine->_sceneManager->setGLTFInstanceTRSWorld(name,
-                                                            WorldVec3(transform.position),
-                                                            transform.rotation,
-                                                            transform.scale)
+                                                             WorldVec3(transform.position),
+                                                             transform.rotation,
+                                                             transform.scale)
+           : false;
+}
+
+bool Engine::set_gltf_instance_visual_rotation(const std::string& name, const glm::quat& rotation)
+{
+    return _engine->_sceneManager
+           ? _engine->_sceneManager->setGLTFInstanceVisualRotation(name, rotation)
+           : false;
+}
+
+bool Engine::set_gltf_instance_visible(const std::string& name, bool visible)
+{
+    return _engine && _engine->_sceneManager
+           ? _engine->_sceneManager->setGLTFInstanceVisible(name, visible)
            : false;
 }
 
@@ -276,6 +290,7 @@ bool Engine::remove_mesh_instance(const std::string& name)
     return removed;
 }
 
+#if VKR_EFFECTS
 bool Engine::set_decal(const std::string& name, const Decal& decal)
 {
     if (!_engine || !_engine->_sceneManager)
@@ -341,6 +356,7 @@ void Engine::clear_decals()
         _engine->_sceneManager->clearDecals();
     }
 }
+#endif
 
 bool Engine::get_mesh_instance_transform(const std::string& name, Transform& out) const
 {
@@ -392,18 +408,19 @@ bool Engine::set_mesh_instance_transform(const std::string& name, const Transfor
 bool Engine::set_render_instance_transform(const std::string& name, const Transform& transform)
 {
     return _engine->_sceneManager
-           ? _engine->_sceneManager->setDynamicInstanceTransform(name, transform.to_matrix())
+           ? _engine->_sceneManager->setDynamicInstanceVisualTransform(name, transform.to_matrix())
            : false;
 }
 
 bool Engine::set_render_instance_transform(const std::string& name, const TransformD& transform)
 {
-    return _engine->_sceneManager
-           ? _engine->_sceneManager->setDynamicInstanceTRSWorld(name,
-                                                                WorldVec3(transform.position),
-                                                                transform.rotation,
-                                                                transform.scale)
-           : false;
+    return set_render_instance_transform(name, StellarPosition(transform.position), transform.rotation, transform.scale);
+}
+
+bool Engine::set_render_instance_transform(const std::string& name, const StellarPosition &position,
+                                           const glm::quat &rotation, const glm::vec3 &scale)
+{
+    return _engine->_sceneManager && _engine->_sceneManager->setDynamicInstanceVisualTRSWorld(name, position, rotation, scale);
 }
 
 void Engine::preload_instance_textures(const std::string& name)

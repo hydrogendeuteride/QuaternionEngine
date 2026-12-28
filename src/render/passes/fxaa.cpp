@@ -1,4 +1,5 @@
 #include "fxaa.h"
+#include "post_pipeline.h"
 
 #include <core/context.h>
 #include <core/descriptor/descriptors.h>
@@ -23,14 +24,9 @@ void FxaaPass::init(EngineContext *context)
 
     _inputSetLayout = _context->getDescriptorLayouts()->singleImageLayout();
 
-    const VkFormat ldrFormat =
-        (_context && _context->getSwapchain())
-            ? _context->getSwapchain()->swapchainImageFormat()
-            : VK_FORMAT_B8G8R8A8_UNORM;
-
     GraphicsPipelineCreateInfo info{};
-    info.vertexShaderPath = _context->getAssets()->shaderPath("fullscreen.vert.spv");
-    info.fragmentShaderPath = _context->getAssets()->shaderPath("fxaa.frag.spv");
+    info.vertexShaderPath = _context->getAssets()->shaderPath("common/fullscreen.vert.spv");
+    info.fragmentShaderPath = _context->getAssets()->shaderPath("post/fxaa.frag.spv");
     info.setLayouts = { _inputSetLayout };
 
     VkPushConstantRange pcr{};
@@ -39,16 +35,7 @@ void FxaaPass::init(EngineContext *context)
     pcr.size = sizeof(FxaaPush);
     info.pushConstants = { pcr };
 
-    info.configure = [ldrFormat](PipelineBuilder &b) {
-        b.set_input_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        b.set_polygon_mode(VK_POLYGON_MODE_FILL);
-        b.set_cull_mode(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE);
-        b.set_multisampling_none();
-        b.disable_depthtest();
-        b.disable_blending();
-        b.set_color_attachment_format(ldrFormat);
-    };
-
+    info.configure = vkutil::fullscreen_config(SwapchainManager::hdr_format);
     _context->pipelines->createGraphicsPipeline("fxaa", info);
 }
 
@@ -75,14 +62,9 @@ RGImageHandle FxaaPass::register_graph(RenderGraph *graph, RGImageHandle ldrInpu
         return ldrInput;
     }
 
-    const VkFormat ldrFormat =
-        (_context && _context->getSwapchain())
-            ? _context->getSwapchain()->swapchainImageFormat()
-            : VK_FORMAT_B8G8R8A8_UNORM;
-
     RGImageDesc desc{};
-    desc.name = "ldr.fxaa";
-    desc.format = ldrFormat;
+    desc.name = "linear.fxaa";
+    desc.format = SwapchainManager::hdr_format;
     desc.extent = _context->getDrawExtent();
     desc.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                  | VK_IMAGE_USAGE_SAMPLED_BIT

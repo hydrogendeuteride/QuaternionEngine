@@ -15,6 +15,7 @@ struct AccelStructureHandle {
     VkAccelerationStructureKHR handle{VK_NULL_HANDLE};
     AllocatedBuffer storage{}; // buffer that backs the AS
     VkDeviceAddress deviceAddress{0};
+    VkDeviceSize size{0};
 };
 
 // Ray tracing helper that caches BLAS per mesh and rebuilds TLAS per frame

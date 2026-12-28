@@ -116,9 +116,17 @@ public:
         // For Kind::Line picks (e.g. orbit polyline), this is the interpolated time at the hit point if provided.
         double time_s = std::numeric_limits<double>::quiet_NaN();
         LinePickPayload line_payload{};
+        uint64_t line_segment_primary_id = 0;
+        uint64_t line_segment_secondary_id = 0;
         Kind kind = Kind::None;
         SelectionLevel selectionLevel = SelectionLevel::None;
         bool valid = false;
+    };
+
+    struct OwnerPickPolicy
+    {
+        bool hover = true;
+        bool click = true;
     };
 
     struct OwnerBindingView
@@ -132,7 +140,10 @@ public:
     void cleanup();
 
     // Consume per-frame input events (mouse click, drag, release).
-    void process_input(const InputSystem &input, bool ui_want_capture_mouse);
+    void process_input(const InputSystem &input,
+                       bool ui_want_capture_mouse,
+                       uint32_t consumed_mouse_button_mask = 0,
+                       bool shift_for_left_drag = false);
 
     void update_hover(bool ui_want_capture_mouse = false);
 
@@ -151,6 +162,40 @@ public:
     const PickInfo &last_pick() const { return _last_pick; }
     const PickInfo &hover_pick() const { return _hover_pick; }
     const std::vector<PickInfo> &drag_selection() const { return _drag_selection; }
+    void clear_drag_selection() { _drag_selection.clear(); }
+
+    // Optional game-owned projection used only for persistent selection visuals.
+    // Raw click and marquee results remain available through last_pick() and
+    // drag_selection() and are never overwritten by the projection.
+    bool selection_projection_active() const { return _selection_projection_active; }
+    const std::vector<PickInfo> &selection_projection() const { return _selection_projection; }
+    void set_selection_projection(std::vector<PickInfo> picks)
+    {
+        _selection_projection.swap(picks);
+        _selection_projection_active = true;
+    }
+    void clear_selection_projection()
+    {
+        _selection_projection.clear();
+        _selection_projection_active = false;
+    }
+
+    // Legacy helpers for callers that intentionally use raw pick storage as
+    // their selection state. Gameplay uses selection_projection() instead.
+    void set_primary_pick(const PickInfo &pick) { _last_pick = pick; }
+    void clear_primary_pick()
+    {
+        _last_pick = {};
+        _last_pick_object_id = 0;
+    }
+    void set_drag_selection(std::vector<PickInfo> picks) { _drag_selection.swap(picks); }
+
+    // Live drag rectangle (window pixels) for marquee visualization. Only valid
+    // while drag_active() is true.
+    bool drag_active() const { return _drag_state.dragging; }
+    glm::vec2 drag_start_window() const { return _drag_state.start; }
+    glm::vec2 drag_current_window() const { return _drag_state.current; }
+    void cancel_drag_interaction() { _drag_state = {}; }
 
     uint32_t last_pick_object_id() const { return _last_pick_object_id; }
 
@@ -162,6 +207,12 @@ public:
 
     void clear_owner_picks(RenderObject::OwnerType owner_type, const std::string &owner_name);
     void clear_all_owner_bindings();
+    void clear_owner_pick_policies();
+
+    void set_owner_pick_policy(RenderObject::OwnerType owner_type,
+                               const std::string &owner_name,
+                               OwnerPickPolicy policy);
+    void clear_owner_pick_policy(RenderObject::OwnerType owner_type, const std::string &owner_name);
 
     void set_owner_binding(RenderObject::OwnerType owner_type,
                            const std::string &owner_name,
@@ -186,11 +237,16 @@ public:
                                const WorldVec3 &a_world,
                                const WorldVec3 &b_world,
                                double a_time_s = std::numeric_limits<double>::quiet_NaN(),
-                               double b_time_s = std::numeric_limits<double>::quiet_NaN());
+                               double b_time_s = std::numeric_limits<double>::quiet_NaN(),
+                               uint64_t primary_id = 0,
+                               uint64_t secondary_id = 0);
     void add_line_pick_segments(uint32_t group_id, std::span<const LinePickSegmentData> segments);
+    bool pick_line(const glm::vec2 &window_pos, PickInfo &out_pick, double *out_depth_m = nullptr) const;
 
     PickInfo *mutable_last_pick() { return &_last_pick; }
     PickInfo *mutable_hover_pick() { return &_hover_pick; }
+    void set_manual_hover_pick(const PickInfo &pick);
+    void clear_manual_hover_pick();
 
     // Selection-level helpers. The glTF node traversal helpers remain available
     // for legacy tooling, but object/member/primitive selection is preferred.
@@ -213,6 +269,8 @@ private:
     {
         bool dragging = false;
         bool button_down = false;
+        bool camera_gesture = false;
+        bool camera_moved = false;
         MouseButton button = MouseButton::Left;
         glm::vec2 start{0.0f};
         glm::vec2 current{0.0f};
@@ -230,8 +288,17 @@ private:
         double viewport_height_px{0.0};
     };
 
+    double terrain_pick_depth(const RenderObject &object, const glm::vec2 &window_pos, double fallback) const;
     bool compute_camera_ray(const glm::vec2 &window_pos, CameraRay &out_ray) const;
     bool pick_line_at_window_pos(const glm::vec2 &window_pos, PickInfo &out_pick, double &out_depth_m) const;
+
+    enum class PickUse : uint8_t
+    {
+        Hover,
+        Click,
+    };
+
+    bool pick_allowed(const PickInfo &pick, PickUse use) const;
 
     void set_pick_from_hit(const RenderObject &hit_object, const WorldVec3 &hit_pos, PickInfo &out_pick);
     bool set_pick_to_gltf_node(PickInfo &pick, Node *target_node);
@@ -281,13 +348,19 @@ private:
 
     PickInfo _last_pick{};
     PickInfo _hover_pick{};
+    bool _manual_hover_pick = false;
     std::vector<PickInfo> _drag_selection{};
+    std::vector<PickInfo> _selection_projection{};
+    bool _selection_projection_active = false;
 
     std::vector<LinePickGroup> _line_pick_groups{};
     std::vector<LinePickSegment> _owned_line_pick_segments{};
     std::vector<LinePickBatch> _line_pick_batches{};
     std::unordered_map<std::string, OwnerBinding> _gltf_owner_bindings{};
     std::unordered_map<std::string, OwnerBinding> _mesh_owner_bindings{};
+    std::unordered_map<std::string, OwnerPickPolicy> _gltf_owner_pick_policies{};
+    std::unordered_map<std::string, OwnerPickPolicy> _mesh_owner_pick_policies{};
+    std::unordered_map<std::string, OwnerPickPolicy> _line_owner_pick_policies{};
 
     glm::vec2 _mouse_pos_window{-1.0f, -1.0f};
     DragState _drag_state{};

@@ -1,4 +1,5 @@
 #include "core/engine_ui/common.h"
+#include "scene/planet/planet_system.h"
 
 namespace vk_engine::debug_ui
 {
@@ -236,9 +237,9 @@ namespace vk_engine::debug_ui
                     edit_target_name = b.name;
                     edit_visible = b.visible;
                     edit_terrain = b.terrain;
-                    edit_center[0] = b.center_world.x;
-                    edit_center[1] = b.center_world.y;
-                    edit_center[2] = b.center_world.z;
+                    edit_center[0] = b.center_world().x;
+                    edit_center[1] = b.center_world().y;
+                    edit_center[2] = b.center_world().z;
                     edit_radius_km = b.radius_m / 1000.0;
                 }
 
@@ -262,7 +263,7 @@ namespace vk_engine::debug_ui
                     planets->set_planet_radius(edit_target_name, std::max(1.0, edit_radius_km * 1000.0));
                 }
 
-                const WorldVec3 to_cam = cam_world - b.center_world;
+                const WorldVec3 to_cam = cam_world - b.center_world();
                 const double dist = glm::length(to_cam);
                 const double alt_base_radius_m = dist - b.radius_m;
                 const WorldVec3 dir_from_center =
@@ -287,28 +288,38 @@ namespace vk_engine::debug_ui
 
                 if (ImGui::Button("Look at##selected"))
                 {
-                    look_at_world(scene->getMainCamera(), b.center_world);
+                    look_at_world(scene->getMainCamera(), b.center_world());
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Teleport: 10000 km above##selected"))
                 {
                     scene->getMainCamera().position_world =
-                        b.center_world + WorldVec3(0.0, 0.0, b.radius_m + 1.0e7);
-                    look_at_world(scene->getMainCamera(), b.center_world);
+                        b.center_world() + WorldVec3(0.0, 0.0, b.radius_m + 1.0e7);
+                    look_at_world(scene->getMainCamera(), b.center_world());
                 }
 
                 if (ImGui::Button("Teleport: 1000 km orbit##selected"))
                 {
                     scene->getMainCamera().position_world =
-                        b.center_world + WorldVec3(0.0, 0.0, b.radius_m + 1.0e6);
-                    look_at_world(scene->getMainCamera(), b.center_world);
+                        b.center_world() + WorldVec3(0.0, 0.0, b.radius_m + 1.0e6);
+                    look_at_world(scene->getMainCamera(), b.center_world());
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Teleport: 10 km above##selected"))
                 {
                     scene->getMainCamera().position_world =
-                        b.center_world + WorldVec3(0.0, 0.0, b.radius_m + 1.0e4);
-                    look_at_world(scene->getMainCamera(), b.center_world);
+                        b.center_world() + WorldVec3(0.0, 0.0, b.radius_m + 1.0e4);
+                    look_at_world(scene->getMainCamera(), b.center_world());
+                }
+
+                if (enabled && b.terrain && b.visible && ImGui::Button("Surface Camera (100 m)##selected"))
+                {
+                    CameraRig &rig = scene->getCameraRig();
+                    if (rig.set_surface_body(b.name, *scene, scene->getMainCamera(), 100.0) && eng->_input)
+                    {
+                        eng->_input->set_mouse_capture(false);
+                        eng->_input->set_cursor_mode(CursorMode::Normal);
+                    }
                 }
 
                 if (ImGui::Button("Destroy selected"))
@@ -387,49 +398,6 @@ namespace vk_engine::debug_ui
                 info.albedo_dir = terr_albedo_dir;
                 planets->create_terrain_planet(info);
             }
-        }
-    }
-
-    void ui_debug_draw(VulkanEngine *eng)
-    {
-        if (!eng || !eng->_context)
-        {
-            ImGui::TextUnformatted("Engine context not available");
-            return;
-        }
-
-        DebugDrawSystem *dd = eng->_debugDraw.get();
-        if (dd)
-        {
-            ImGui::SeparatorText("Debug Draw");
-
-            bool enabled = dd->settings().enabled;
-            if (ImGui::Checkbox("Enabled", &enabled))
-            {
-                dd->settings().enabled = enabled;
-            }
-
-            ImGui::SameLine();
-            ImGui::Checkbox("Depth-tested", &dd->settings().show_depth_tested);
-            ImGui::SameLine();
-            ImGui::Checkbox("Overlay", &dd->settings().show_overlay);
-
-            bool physics_layer = (dd->settings().layer_mask & static_cast<uint32_t>(DebugDrawLayer::Physics)) != 0u;
-            if (ImGui::Checkbox("Layer: Physics", &physics_layer))
-            {
-                if (physics_layer)
-                {
-                    dd->settings().layer_mask |= static_cast<uint32_t>(DebugDrawLayer::Physics);
-                }
-                else
-                {
-                    dd->settings().layer_mask &= ~static_cast<uint32_t>(DebugDrawLayer::Physics);
-                }
-            }
-
-            ImGui::SliderInt("Segments", &dd->settings().segments, 8, 128);
-            ImGui::SliderFloat("Line width (px)", &dd->settings().line_width_px, 1.0f, 8.0f, "%.1f");
-            ImGui::SliderFloat("Line AA (px)", &dd->settings().line_aa_px, 0.0f, 4.0f, "%.1f");
         }
     }
 } // namespace vk_engine::debug_ui

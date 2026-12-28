@@ -63,12 +63,12 @@ void FreeCameraMode::process_input(SceneManager & /*scene*/,
         if (e.type == InputEvent::Type::MouseButtonDown && e.mouse_button == MouseButton::Right)
         {
             _rmb_down = true;
-            input.set_cursor_mode(CursorMode::Relative);
+            input.set_mouse_capture(true);
         }
         else if (e.type == InputEvent::Type::MouseButtonUp && e.mouse_button == MouseButton::Right)
         {
             _rmb_down = false;
-            input.set_cursor_mode(CursorMode::Normal);
+            input.set_mouse_capture(false);
         }
         else if (e.type == InputEvent::Type::MouseMove && _rmb_down)
         {
@@ -103,18 +103,16 @@ void FreeCameraMode::process_input(SceneManager & /*scene*/,
             }
             else
             {
-                // Exponential scale for pleasant feel
-                float factor = std::pow(1.15f, steps);
-                _settings.move_speed = std::clamp(_settings.move_speed * factor, 0.06f, 300000000.0f);
+                _settings.adjust_move_speed(steps);
             }
         }
     }
 
-    // Safety: if mouse state shows RMB is no longer down, release relative mode.
+    // Safety: if mouse state shows RMB is no longer down, release mouse capture.
     if (_rmb_down && !st.mouse_down(MouseButton::Right))
     {
         _rmb_down = false;
-        input.set_cursor_mode(CursorMode::Normal);
+        input.set_mouse_capture(false);
     }
 }
 
@@ -137,8 +135,7 @@ void FreeCameraMode::update(SceneManager & /*scene*/, Camera &camera, float dt)
     // Move in camera-local space.
     if (_velocity.x != 0.0f || _velocity.y != 0.0f || _velocity.z != 0.0f)
     {
-        glm::vec3 local_delta = _velocity * (_settings.move_speed * dt);
-        glm::vec3 world_delta = glm::rotate(camera.orientation, local_delta);
-        camera.position_world += glm::dvec3(world_delta);
+        const glm::dvec3 local_delta = glm::dvec3(_velocity) * (static_cast<double>(_settings.move_speed) * dt);
+        camera.position_world += glm::dquat(camera.orientation) * local_delta;
     }
 }

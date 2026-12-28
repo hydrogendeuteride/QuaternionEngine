@@ -12,7 +12,7 @@ namespace GameAPI
 void Engine::set_volumetrics_enabled(bool enabled)
 {
     if (!_engine || !_engine->_context) return;
-    _engine->_context->enableVolumetrics = enabled;
+    _engine->_context->enableVolumetrics = enabled && _engine->_context->renderer.effects;
 }
 
 bool Engine::get_volumetrics_enabled() const

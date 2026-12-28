@@ -20,7 +20,6 @@ void FrameResources::init(DeviceManager *deviceManager,
 
     VK_CHECK(vkCreateFence(deviceManager->device(), &fenceCreateInfo, nullptr, &_renderFence));
     VK_CHECK(vkCreateSemaphore(deviceManager->device(), &semaphoreCreateInfo, nullptr, &_swapchainSemaphore));
-    VK_CHECK(vkCreateSemaphore(deviceManager->device(), &semaphoreCreateInfo, nullptr, &_renderSemaphore));
 
     _frameDescriptors.init(deviceManager->device(), 1000, framePoolSizes);
 }
@@ -39,11 +38,6 @@ void FrameResources::cleanup(DeviceManager *deviceManager)
     {
         vkDestroyFence(deviceManager->device(), _renderFence, nullptr);
         _renderFence = VK_NULL_HANDLE;
-    }
-    if (_renderSemaphore)
-    {
-        vkDestroySemaphore(deviceManager->device(), _renderSemaphore, nullptr);
-        _renderSemaphore = VK_NULL_HANDLE;
     }
     if (_swapchainSemaphore)
     {

@@ -144,15 +144,19 @@ public:
         std::optional<BoundsType> boundsType;
     };
 
-    void init(VulkanEngine *engine);
+    void init(VulkanEngine *engine)
+    {
+        _engine = engine;
+        _locator.init();
+    }
 
     void cleanup();
 
-    std::string shaderPath(std::string_view name) const;
+    std::string shaderPath(std::string_view name) const { return _locator.shaderPath(name); }
 
-    std::string modelPath(std::string_view name) const;
+    std::string modelPath(std::string_view name) const { return _locator.modelPath(name); }
 
-    std::string assetPath(std::string_view name) const;
+    std::string assetPath(std::string_view name) const { return _locator.assetPath(name); }
 
     std::optional<std::shared_ptr<LoadedGLTF> > loadGLTF(std::string_view nameOrPath);
     std::optional<std::shared_ptr<LoadedGLTF> > loadGLTF(std::string_view nameOrPath,
@@ -185,6 +189,7 @@ public:
 
     bool removeMesh(const std::string &name);
     bool removeMeshDeferred(const std::string &name, DeletionQueue &dq);
+    bool removeMaterialBuffer(const std::string &name, DeletionQueue *dq = nullptr);
 
     // Convenience: create a PBR material from constants using engine default textures
     std::shared_ptr<GLTFMaterial> createMaterialFromConstants(const std::string &name,
@@ -224,6 +229,9 @@ private:
     std::unordered_map<std::string, std::shared_ptr<MeshAsset> > _meshCache;
     std::unordered_map<std::string, AllocatedBuffer> _meshMaterialBuffers;
     std::unordered_map<std::string, std::vector<AllocatedImage> > _meshOwnedImages;
+    // Per-mesh materials watched by TextureCache; unwatched when the mesh is removed.
+    std::unordered_map<std::string, std::shared_ptr<GLTFMaterial> > _meshWatchedMaterials;
+    void unwatchMeshMaterial(const std::string &name);
     struct MeshVfxMaterialRecord
     {
         MeshVfxMaterialSettings settings{};

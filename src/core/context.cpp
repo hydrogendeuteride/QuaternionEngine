@@ -5,6 +5,10 @@
 #include "core/frame/resources.h"
 #include "core/descriptor/manager.h"
 #include "core/descriptor/descriptors.h"
+#include "core/pipeline/sampler.h"
+#if VKR_PLANET
+#include "scene/planet/planet_system.h"
+#endif
 
 #include <algorithm>
 #include <vk_mem_alloc.h>
@@ -50,6 +54,21 @@ void EngineContext::setShadowMapResolution(uint32_t resolution)
     shadowSettings.shadowMapResolution = getShadowMapResolution();
 }
 
+void EngineContext::writeSceneTextures(DescriptorWriter &writer) const
+{
+    VkImageView view = emptyRingView;
+#if VKR_PLANET
+    if (const auto *planets = scene ? scene->get_planet_system() : nullptr)
+        view = planets->ring_atlas().view();
+#endif
+    if (view == VK_NULL_HANDLE || !getSamplers())
+    {
+        return;
+    }
+    writer.write_image(kSceneRingProfileBinding, view, getSamplers()->linearClampEdge(),
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+}
+
 VkDescriptorSet EngineContext::getOrCreateSceneDataDescriptor()
 {
     if (_cachedSceneDataFrame == frameIndex && _cachedSceneDataSet != VK_NULL_HANDLE)
@@ -75,6 +94,7 @@ VkDescriptorSet EngineContext::getOrCreateSceneDataDescriptor()
         dev->device(), layouts->gpuSceneDataLayout());
     DescriptorWriter writer;
     writer.write_buffer(0, buf.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    writeSceneTextures(writer);
     writer.update_set(dev->device(), set);
 
     _cachedSceneDataSet = set;

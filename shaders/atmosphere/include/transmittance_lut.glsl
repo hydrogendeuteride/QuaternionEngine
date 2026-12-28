@@ -1,5 +1,13 @@
 const float TRANSMITTANCE_MAX_AIRMASS = 65504.0;
 
+// Mean transmittance over a homogeneous step, with the thin-step limit at zero.
+vec3 integrate_step_transmittance(vec3 opticalDepth)
+{
+    vec3 series = vec3(1.0) - opticalDepth * 0.5 + opticalDepth * opticalDepth / 6.0;
+    vec3 integral = (vec3(1.0) - exp(-opticalDepth)) / max(opticalDepth, vec3(1e-6));
+    return mix(integral, series, lessThan(opticalDepth, vec3(1e-3)));
+}
+
 float transmittance_horizon_mu(float r, float planetRadius)
 {
     if (planetRadius <= 0.0 || r <= 0.0)

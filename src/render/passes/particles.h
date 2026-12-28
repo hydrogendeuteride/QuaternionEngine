@@ -31,6 +31,10 @@ public:
         glm::vec3 emitter_dir_local{0.0f, 1.0f, 0.0f};
         float cone_angle_degrees{20.0f};
 
+        // Render-local displacement applied to live particles by the next
+        // update dispatch, then cleared (per-frame, consume-once).
+        glm::vec3 motion_delta_local{0.0f};
+
         float min_speed{2.0f};
         float max_speed{8.0f};
 
@@ -97,7 +101,7 @@ public:
     // Preload a VFX texture (e.g. "vfx/flame.ktx2"). Safe to call from UI.
     void preload_vfx_texture(const std::string &assetName);
     // Preload all textures referenced by current systems. Call once per frame before ResourceUploads pass is registered.
-    void preload_needed_textures();
+    void preload_textures() override;
 
 private:
     struct FreeRange

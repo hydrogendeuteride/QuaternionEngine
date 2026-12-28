@@ -1,7 +1,10 @@
 #pragma once
 #include "render/renderpass.h"
 #include <render/graph/types.h>
-#include <span>
+#include "core/config.h"
+#include <array>
+#include <vector>
+#include "render/passes/cloud_shadow.h"
 
 class LightingPass : public IRenderPass
 {
@@ -14,6 +17,14 @@ public:
 
     const char *getName() const override { return "Lighting"; }
 
+    // Recorded after the graph has been built, so the callback owns its handles.
+    struct ShadowMaps
+    {
+        std::array<RGImageHandle, kShadowCascadeCount> cascades{};
+        std::vector<RGImageHandle> spots;
+        std::vector<RGImageHandle> points;
+    };
+
     // Register lighting; consumes GBuffer + CSM cascades.
     void register_graph(class RenderGraph *graph,
                         RGImageHandle drawHandle,
@@ -21,9 +32,8 @@ public:
                         RGImageHandle gbufferNormal,
                         RGImageHandle gbufferAlbedo,
                         RGImageHandle gbufferExtra,
-                        std::span<RGImageHandle> shadowCascades,
-                        std::span<RGImageHandle> spotShadowMaps,
-                        std::span<RGImageHandle> pointShadowFaces);
+                        const ShadowMaps &maps,
+                        CloudShadowMap cloudShadow);
 
 private:
     EngineContext *_context = nullptr;
@@ -49,9 +59,8 @@ private:
                        RGImageHandle gbufferNormal,
                        RGImageHandle gbufferAlbedo,
                        RGImageHandle gbufferExtra,
-                       std::span<RGImageHandle> shadowCascades,
-                       std::span<RGImageHandle> spotShadowMaps,
-                       std::span<RGImageHandle> pointShadowFaces);
+                       const ShadowMaps &maps,
+                       CloudShadowMap cloudShadow);
 
     DeletionQueue _deletionQueue;
 };

@@ -1,4 +1,7 @@
 #include "core/engine_ui/common.h"
+#if VKR_PLANET
+#include "scene/planet/planet_system.h"
+#endif
 
 namespace vk_engine::debug_ui
 {
@@ -575,12 +578,13 @@ namespace vk_engine::debug_ui
                 target = GizmoTarget::MeshInstance;
                 ImGui::Text("Editing mesh instance: %s", pick->ownerName.c_str());
             }
+#if VKR_PLANET
             else if (PlanetSystem *planets = sceneMgr->get_planet_system())
             {
                 PlanetSystem::PlanetBody *body = planets->find_body_by_name(pick->ownerName);
                 if (body)
                 {
-                    glm::vec3 tLocal = world_to_local(body->center_world, sceneMgr->get_world_origin());
+                    glm::vec3 tLocal = world_to_local(body->center_world(), sceneMgr->get_world_origin());
                     targetTransform = make_trs_matrix(tLocal,
                                                       glm::quat(1.0f, 0.0f, 0.0f, 0.0f),
                                                       glm::vec3(1.0f));
@@ -593,6 +597,8 @@ namespace vk_engine::debug_ui
                     }
                 }
             }
+#endif
+
         }
         else if (pick->ownerType == RenderObject::OwnerType::GLTFInstance)
         {
@@ -692,6 +698,7 @@ namespace vk_engine::debug_ui
                 case GizmoTarget::GLTFInstance:
                     sceneMgr->setGLTFInstanceTransformLocal(pick->ownerName, targetTransform);
                     break;
+#if VKR_PLANET
                 case GizmoTarget::Planet:
                 {
                     PlanetSystem *planets = sceneMgr->get_planet_system();
@@ -728,6 +735,8 @@ namespace vk_engine::debug_ui
                     }
                     break;
                 }
+#endif
+
                 default:
                     break;
             }

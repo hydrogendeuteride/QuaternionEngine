@@ -11,12 +11,12 @@ class RenderGraph;
 class RGPassResources;
 class TonemapPass;
 
-// Simple auto-exposure pass:
-// - GPU: compute average log-luminance from the final HDR buffer (pre-tonemap)
-// - CPU: read back per-frame luminance after fence wait and drive TonemapPass exposure
+// Meters visible surfaces in HDR and drives TonemapPass exposure after readback.
 class AutoExposurePass final : public IRenderPass
 {
 public:
+    static constexpr float DEFAULT_MAX_EXPOSURE = 128.0f;
+
     void init(EngineContext *context) override;
     void cleanup() override;
     void execute(VkCommandBuffer) override; // Not used directly; executed via render graph
@@ -27,7 +27,8 @@ public:
     void begin_frame(uint32_t frame_slot, float dt_sec, TonemapPass &tonemap);
 
     // Register luminance measurement into the render graph (compute, no outputs).
-    void register_graph(RenderGraph *graph, RGImageHandle hdrInput);
+    void register_graph(RenderGraph *graph, RGImageHandle hdrInput, RGImageHandle surfacePosition,
+                        RGImageHandle surfaceNormal);
 
     // Runtime controls
     void set_enabled(bool enabled, float current_exposure = 1.0f);
@@ -55,43 +56,44 @@ public:
     float exposure() const { return _exposure; }
     float target_exposure() const { return _target_exposure; }
     float last_luminance() const { return _last_luminance; }
+    bool metering_surface() const { return _metering_surface; }
 
 private:
     static constexpr uint32_t k_frame_overlap = 2;
 
-    struct Readback
+    struct ReadbackSlot
     {
-        float avg_log2_lum = 0.0f;
-        float avg_lum = 0.18f;
-        float valid = 0.0f;
-        float _pad = 0.0f;
+        AllocatedBuffer histogram{};
+        bool pending{false};
     };
-    static_assert(sizeof(Readback) == 16);
 
     void dispatch_measure(VkCommandBuffer cmd,
                           EngineContext *ctx,
                           const RGPassResources &res,
                           RGImageHandle hdrInput,
+                          RGImageHandle surfacePosition,
+                          RGImageHandle surfaceNormal,
                           uint32_t frame_slot);
 
     EngineContext *_context = nullptr;
 
     bool _enabled = false;
 
-    // Exposure model: exposure = (key / Lavg) * compensation, clamped and smoothed.
+    // Full highlight adaptation, partial shadow adaptation, then compensation.
     float _key_value = 0.18f;
     float _compensation = 1.0f;
     float _min_exposure = 0.05f;
-    float _max_exposure = 2.0f;
-    float _speed_up = 4.0f;   // 1/sec
-    float _speed_down = 1.0f; // 1/sec
+    float _max_exposure = DEFAULT_MAX_EXPOSURE;
+    float _speed_up = 1.0f;   // 1/sec
+    float _speed_down = 4.0f; // 1/sec
 
     float _exposure = 1.0f;
     bool _have_exposure = false;
+    bool _metering_surface = false;
 
     float _target_exposure = 1.0f;
     float _last_luminance = 0.18f;
 
-    std::array<AllocatedBuffer, k_frame_overlap> _readback_buffers{};
+    std::array<ReadbackSlot, k_frame_overlap> _readback_slots{};
 };
 

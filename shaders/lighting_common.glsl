@@ -3,6 +3,35 @@
 
 const float PI = 3.14159265359;
 
+#include "atmosphere/include/diffuse_sky.glsl"
+
+bool atmosphere_terrain_light(vec3 pos, vec3 normal, vec3 sunDir, out vec3 transmittance, out vec3 skyLight)
+{
+    transmittance = vec3(1.0);
+    skyLight = vec3(0.0);
+    float radius = sceneData.atmosphereSurface.w;
+    if (radius <= 0.0)
+    {
+        return false;
+    }
+    vec3 radial = pos - sceneData.atmosphereSurface.xyz;
+    float surfaceRadius = length(radial);
+    float altitude = surfaceRadius - radius;
+    float tolerance = max(radius * 0.002, 64.0);
+    vec2 terrain = sceneData.atmosphereTerrain.xy;
+    if (altitude < terrain.x - tolerance || altitude > terrain.y + tolerance || surfaceRadius <= 0.0)
+    {
+        return false;
+    }
+    vec3 up = radial / surfaceRadius;
+    float sunCos = dot(up, sunDir);
+    vec3 zenithDepth = max(sceneData.atmosphereIrradiance.rgb, vec3(0.0));
+    transmittance = exp(-zenithDepth / max(sunCos, 0.025));
+    float skyFacing = clamp(0.5 + 0.5 * dot(normal, up), 0.0, 1.0);
+    skyLight = diffuse_sky_irradiance(sunCos, sceneData.atmosphereIrradiance.w) * (skyFacing / PI);
+    return true;
+}
+
 float pow5(float x)
 {
     float x2 = x * x;

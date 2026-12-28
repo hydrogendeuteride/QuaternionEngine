@@ -564,7 +564,7 @@ void LoadedGLTF::clearAll()
         {
             if (mat && mat->data.materialSet != VK_NULL_HANDLE)
             {
-                cache->unwatchSet(mat->data.materialSet);
+                cache->unwatch(mat->data);
             }
         }
     }

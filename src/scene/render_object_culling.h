@@ -45,7 +45,8 @@ namespace scene::culling
         return frustum::intersects_obb(planes, bounds.center_local, bounds.basis, obj.bounds.extents);
     }
 
-    inline bool is_occluded_by_planet(const VisibilityBounds &bounds,
+    inline bool is_occluded_by_planet(const RenderObject &obj,
+                                      const VisibilityBounds &bounds,
                                       const glm::vec3 &camera_local,
                                       const GPUSceneData &scene_data)
     {
@@ -76,6 +77,11 @@ namespace scene::culling
             }
 
             const glm::vec3 occluder_center = glm::vec3(occluder);
+            // The nominal sphere can cover its own terrain where elevation is negative.
+            if (obj.planet_center_local && *obj.planet_center_local == occluder_center)
+            {
+                continue;
+            }
             const glm::vec3 to_occluder = occluder_center - camera_local;
             const float occluder_dist = glm::length(to_occluder);
             if (!(occluder_dist > occluder_radius))

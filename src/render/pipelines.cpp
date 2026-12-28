@@ -225,6 +225,12 @@ void PipelineBuilder::enable_blending_alphablend()
     _colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
 }
 
+void PipelineBuilder::enable_blending_premultiplied()
+{
+    enable_blending_alphablend();
+    _colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+}
+
 void PipelineBuilder::set_color_write_mask(VkColorComponentFlags mask)
 {
     _colorBlendAttachment.colorWriteMask = mask;

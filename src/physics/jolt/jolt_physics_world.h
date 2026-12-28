@@ -76,6 +76,10 @@ namespace Physics
 
         glm::vec3 get_angular_velocity(BodyId id) const override;
 
+        glm::vec3 get_unit_inertia(BodyId id) const override;
+        bool get_mass_properties(BodyId id,
+                                 MassProperties &out) const override;
+
         uint64_t get_user_data(BodyId id) const override;
 
         void set_position(BodyId id, const glm::dvec3 &position) override;
@@ -87,6 +91,10 @@ namespace Physics
         void set_linear_velocity(BodyId id, const glm::vec3 &velocity) override;
 
         void set_angular_velocity(BodyId id, const glm::vec3 &velocity) override;
+
+        bool set_mass(BodyId id, float mass) override;
+        bool set_mass_properties(BodyId id,
+                                 const MassProperties &properties) override;
 
         void set_user_data(BodyId id, uint64_t user_data) override;
 

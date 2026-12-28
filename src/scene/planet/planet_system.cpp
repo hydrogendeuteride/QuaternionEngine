@@ -2,6 +2,7 @@
 #include "planet_patch_helpers.h"
 
 #include <core/context.h>
+#include <core/util/logger.h>
 #include <core/device/resource.h>
 #include <core/frame/resources.h>
 #include <core/types.h>
@@ -11,14 +12,18 @@
 #include <core/pipeline/sampler.h>
 #include <scene/planet/cubesphere.h>
 #include <scene/planet/planet_heightmap.h>
+#include <scene/frustum_culling.h>
 #include <scene/tangent_space.h>
 #include <scene/vk_scene.h>
 
 #include <glm/gtc/quaternion.hpp>
+#include <orbitsim/coordinate_frames.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <numbers>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -26,6 +31,22 @@
 
 namespace
 {
+    glm::dquat zero_spin_orientation(const glm::dvec3 &axis)
+    {
+        const glm::dvec3 up{0.0, 1.0, 0.0};
+        const double length = std::hypot(axis.x, axis.y, axis.z);
+        orbitsim::State state{};
+        state.spin.axis = length > 0.0 && std::isfinite(length) ? axis / length : up;
+        const auto frame = orbitsim::make_body_fixed_frame(state);
+        if (!frame)
+        {
+            return {1.0, 0.0, 0.0, 0.0};
+        }
+
+        const glm::dmat3 fixed_to_world(frame->ex_i, frame->ey_i, frame->ez_i);
+        return glm::normalize(glm::quat_cast(fixed_to_world * planet::k_map_to_fixed));
+    }
+
     using PatchKey = planet::PatchKey;
     using PatchKeySet = std::unordered_set<PatchKey, planet::PatchKeyHash>;
     using PatchLevelMap = std::unordered_map<PatchKey, uint32_t, planet::PatchKeyHash>;
@@ -93,12 +114,36 @@ namespace
         }
     }
 
-    float ocean_shell_offset_m(double radius_m)
+    void emit_cloud_deck(EngineContext &ctx, const PlanetSystem::PlanetBody &body, glm::vec3 center,
+                         double diameter_px, uint32_t object_id, DrawContext &draw)
     {
-        // Ocean is rendered as a separate shell over terrain patches. Keep enough
-        // radial separation to beat reversed-Z precision and patch-boundary depth ties.
-        const double scaled = radius_m * 1.0e-6;
-        return static_cast<float>(std::max(2.0, scaled));
+        const bool active = ctx.atmosphere.bodyName == body.name;
+        if (!ctx.textures || (active && !ctx.enablePlanetClouds)) return;
+
+        const PlanetCloudDeck &deck = body.cloud_deck;
+        const auto offset = ctx.scene->getMainCamera().world_position().relative_to(body.position);
+        const auto relative = glm::conjugate(body.body_to_world) * offset;
+        const double altitude = glm::length(relative / body.shape_scale()) - body.radius_m;
+        // Blend out the photographic base while the resolved volume above it takes over.
+        const double top = deck.base_m + deck.thickness_m;
+        const float opacity = active ? float(glm::smoothstep(top, top + 4.0 * deck.thickness_m, altitude)) : 1.0f;
+        if (opacity <= 0.0f || altitude <= deck.base_m) return;
+
+        const bool high_res = diameter_px > 1.5 * PlanetSystem::k_lod_tier_dims[0];
+        bool ready = high_res;
+        for (size_t i = 0; i < body.cloud_faces.size(); ++i)
+        {
+            ctx.textures->markUsed(body.cloud_previews[i], ctx.frameIndex);
+            if (high_res)
+            {
+                ctx.textures->markUsed(body.cloud_faces[i], ctx.frameIndex);
+                ready &= ctx.textures->state(body.cloud_faces[i]) == TextureCache::EntryState::Resident;
+            }
+        }
+        const float radius = static_cast<float>(body.radius_m + deck.base_m);
+        draw.CloudDecks.push_back({glm::vec4(center, radius), glm::quat(body.body_to_world),
+                                   float(body.polar_scale()), opacity, object_id,
+                                   ready ? body.cloud_faces : body.cloud_previews});
     }
 
     uint32_t ocean_patch_index_count(uint32_t resolution)
@@ -226,7 +271,61 @@ namespace
 void PlanetSystem::init(EngineContext *context)
 {
     _context = context;
+    _ring_atlas.init(context);
     start_terrain_patch_workers();
+}
+
+void PlanetSystem::PlanetBody::set_temperature(double kelvin)
+{
+    // Same blackbody fit as shaders/blackbody.glsl, white-balanced to the Sun.
+    const auto blackbody = [](double temperature) {
+        const double t = std::clamp(temperature, 1000.0, 40000.0) * 0.01;
+        const double r = t <= 66.0 ? 255.0 : 329.698727446 * std::pow(t - 60.0, -0.1332047592);
+        const double g = t <= 66.0 ? 99.4708025861 * std::log(t) - 161.1195681661
+                                   : 288.1221695283 * std::pow(t - 60.0, -0.0755148492);
+        const double b = t >= 66.0 ? 255.0 : t <= 19.0 ? 0.0 : 138.5177312231 * std::log(t - 10.0) - 305.0447927307;
+        return glm::pow(glm::clamp(glm::dvec3(r, g, b) / 255.0, 0.0, 1.0), glm::dvec3(2.2));
+    };
+    static const auto solar_white = blackbody(5772.0);
+    const glm::dvec3 tint = blackbody(kelvin) / solar_white;
+    stellar_color = glm::vec3(tint / glm::dot(tint, glm::dvec3(0.2126, 0.7152, 0.0722)));
+    const double radius_solar = radius_m / 695700000.0;
+    luminosity_solar = radius_solar * radius_solar * std::pow(kelvin / 5772.0, 4.0);
+}
+
+double PlanetSystem::PlanetBody::apparent_flux(double distance_m) const
+{
+    const double distance_ly = std::max(distance_m, radius_m) / LIGHT_YEAR_M;
+    return luminosity_solar / (distance_ly * distance_ly);
+}
+
+void PlanetSystem::PlanetBody::set_spin_angle(double angle_rad)
+{
+    constexpr glm::dvec3 up{0.0, 1.0, 0.0};
+    const double angle = std::isfinite(angle_rad) ? angle_rad : planet::k_default_spin_angle_rad;
+    const double phase = std::remainder(angle, 2.0 * std::numbers::pi);
+    body_to_world = zero_spin_to_world * glm::angleAxis(phase, up);
+}
+
+void PlanetSystem::assign_rings(PlanetBody &body, const PlanetRingDesc &rings)
+{
+    _ring_atlas.release(body.ring_slot);
+    body.ring_slot = -1;
+    body.ring_normal = glm::vec3(0.0f);
+    body.ring_planet_albedo = 0.0f;
+    if (!rings.enabled())
+    {
+        return;
+    }
+
+    body.ring_slot = _ring_atlas.acquire(rings, static_cast<uint32_t>(std::hash<std::string>{}(body.name)));
+    if (body.ring_slot < 0)
+    {
+        Logger::warn("[PlanetSystem] No free ring slot for '{}' (max {}).", body.name, kMaxPlanetRings);
+        return;
+    }
+    body.ring_normal = glm::normalize(rings.normal);
+    body.ring_planet_albedo = rings.planet_albedo;
 }
 
 void PlanetSystem::set_earth_debug_tint_patches_by_lod(bool enabled)
@@ -275,7 +374,7 @@ void PlanetSystem::cleanup()
             {
                 if (mat.materialSet != VK_NULL_HANDLE)
                 {
-                    textures->unwatchSet(mat.materialSet);
+                    textures->unwatch(mat);
                 }
             }
         }
@@ -342,51 +441,113 @@ void PlanetSystem::cleanup()
 
     _terrain_states.clear();
 
+    _body_indices.clear();
     _bodies.clear();
+    _ring_atlas.cleanup();
+}
+
+const PlanetSystem::PlanetBody *PlanetSystem::nearest_star(const WorldVec3 &position) const
+{
+    const PlanetBody *nearest = nullptr;
+    double minimum = std::numeric_limits<double>::infinity();
+    for (const auto &body : _bodies)
+    {
+        if (!body.stellar || !body.visible) continue;
+        const auto offset = body.relative_to(position);
+        const double distance_squared = glm::dot(offset, offset);
+        if (distance_squared < minimum)
+        {
+            minimum = distance_squared;
+            nearest = &body;
+        }
+    }
+    return nearest;
 }
 
 PlanetSystem::PlanetBody *PlanetSystem::find_body_by_name(std::string_view name)
 {
-    auto it = std::find_if(_bodies.begin(), _bodies.end(),
-                           [&](const PlanetBody &b) { return b.name == name; });
-    return it != _bodies.end() ? &(*it) : nullptr;
+    auto it = _body_indices.find(std::string(name));
+    return it == _body_indices.end() ? nullptr : &_bodies[it->second];
+}
+
+double PlanetSystem::PlanetBody::shape_radius_m(const glm::dvec3 &dir_world) const
+{
+    if (!(shape.flattening > 0.0f))
+    {
+        return radius_m;
+    }
+    const glm::dvec3 d = glm::conjugate(body_to_world) * dir_world;
+    return planet::shape_radius(radius_m, polar_scale(), d.x, d.y, d.z);
 }
 
 double PlanetSystem::sample_terrain_displacement_m(const PlanetBody &body, const glm::dvec3 &dir_from_center) const
 {
+    // Flattening lowers the surface below the equatorial radius away from the equator.
+    const double shape_offset = body.shape_radius_m(dir_from_center) - body.radius_m;
     if (!body.terrain || !(body.terrain_height_max_m > 0.0 || body.terrain_height_offset_m != 0.0))
     {
-        return 0.0;
+        return shape_offset;
     }
 
     const TerrainState *state = find_terrain_state(body.name);
     if (!state)
     {
-        return 0.0;
+        return shape_offset;
     }
 
     planet::CubeFace face = planet::CubeFace::PosX;
     double u01 = 0.0;
     double v01 = 0.0;
-    if (!planet::cubesphere_direction_to_face_uv(dir_from_center, face, u01, v01))
+    const glm::dvec3 body_dir = glm::conjugate(body.body_to_world) * dir_from_center;
+    if (!planet::cubesphere_direction_to_face_uv(body_dir, face, u01, v01))
     {
-        return 0.0;
+        return shape_offset;
     }
 
     const uint32_t face_index = static_cast<uint32_t>(face);
     if (face_index >= state->height_faces.size())
     {
-        return 0.0;
+        return shape_offset;
     }
 
     const planet::HeightFace &height_face = state->height_faces[face_index];
     if (height_face.width == 0 || height_face.height == 0 || height_face.texels.empty())
     {
-        return 0.0;
+        return shape_offset;
     }
 
-    const float h01 = planet::sample_height(height_face, static_cast<float>(u01), static_cast<float>(v01));
-    return body.terrain_height_offset_m + static_cast<double>(h01) * body.terrain_height_max_m;
+    const float h01 = planet::sample_surface_height(height_face, static_cast<float>(u01), static_cast<float>(v01)).height;
+    return shape_offset + body.terrain_height_offset_m + static_cast<double>(h01) * body.terrain_height_max_m;
+}
+
+bool PlanetSystem::terrain_ready(std::string_view name) const
+{
+    const auto *state = find_terrain_state(name);
+    if (!state || state->current_render_cut.empty() || !_context || !_context->textures) return false;
+    if (state->height_job.valid()) return false;
+    const auto &leaves = state->quadtree.visible_leaves();
+    if (leaves.empty()) return false;
+    const PatchKeySet cut(state->current_render_cut.begin(), state->current_render_cut.end());
+    for (auto key : leaves)
+    {
+        // A balancing split may refine the requested leaf. A coarser ancestor
+        // in the current cut means its requested children are still loading.
+        if (!is_terrain_patch_ready(*state, key)) return false;
+        while (key.level > 0)
+        {
+            key = make_parent_key(key);
+            if (cut.contains(key)) return false;
+        }
+    }
+    if (state->lod_tier != state->target_tier) return false;
+    for (const auto &map : state->map_tiers)
+    {
+        const auto &tier = map[state->lod_tier];
+        for (auto handle : tier.handles)
+            if (handle != TextureCache::InvalidHandle &&
+                _context->textures->state(handle) != TextureCache::EntryState::Resident) return false;
+    }
+    return true;
 }
 
 const PlanetSystem::EarthDebugStats &PlanetSystem::terrain_debug_stats(std::string_view name) const
@@ -421,10 +582,15 @@ PlanetSystem::PlanetBody *PlanetSystem::create_mesh_planet(const MeshPlanetCreat
 
     PlanetBody body{};
     body.name = info.name;
-    body.center_world = info.center_world;
+    body.position = StellarPosition(info.center_world);
+    body.zero_spin_to_world = zero_spin_orientation(info.spin_axis);
+    body.set_spin_angle(info.spin_angle_rad);
     body.radius_m = info.radius_m;
+    body.shape = info.shape;
+    body.optics = info.optics;
     body.visible = info.visible;
     body.terrain = false;
+    body.distance_lod = info.distance_lod;
     body.base_color = info.base_color;
     body.metallic = info.metallic;
     body.roughness = info.roughness;
@@ -432,7 +598,6 @@ PlanetSystem::PlanetBody *PlanetSystem::create_mesh_planet(const MeshPlanetCreat
     if (_context && _context->assets)
     {
         AssetManager *assets = _context->assets;
-
         const std::string asset_name = fmt::format("Planet_{}", info.name);
         const GLTFMetallic_Roughness::MaterialConstants mc =
                 planet_helpers::make_planet_constants(info.base_color, info.metallic, info.roughness);
@@ -464,6 +629,8 @@ PlanetSystem::PlanetBody *PlanetSystem::create_mesh_planet(const MeshPlanetCreat
         }
     }
 
+    assign_rings(body, info.rings);
+    _body_indices.emplace(body.name, _bodies.size());
     _bodies.push_back(std::move(body));
     return &_bodies.back();
 }
@@ -474,21 +641,34 @@ PlanetSystem::PlanetBody *PlanetSystem::create_terrain_planet(const TerrainPlane
     {
         return nullptr;
     }
+    if (!info.height_dir.empty() &&
+        (!std::isfinite(info.height_offset_m) || info.height_offset_m <= -info.radius_m))
+    {
+        return nullptr;
+    }
 
     PlanetBody body{};
     body.name = info.name;
-    body.center_world = info.center_world;
+    body.position = StellarPosition(info.center_world);
+    body.zero_spin_to_world = zero_spin_orientation(info.spin_axis);
+    body.set_spin_angle(info.spin_angle_rad);
     body.radius_m = info.radius_m;
+    body.shape = info.shape;
+    body.optics = info.optics;
     body.visible = info.visible;
 
+    body.stream_height = info.stream_height;
     body.terrain = true;
+    body.distance_lod = info.distance_lod;
     body.base_color = info.base_color;
     body.metallic = info.metallic;
     body.roughness = info.roughness;
+    body.cloud_deck = info.cloud_deck;
     body.terrain_albedo_dir = info.albedo_dir;
+    body.terrain_albedo_preview_dir = info.albedo_preview_dir;
     body.terrain_height_dir = info.height_dir;
     body.terrain_height_max_m = (!info.height_dir.empty()) ? std::max(0.0, info.height_max_m) : 0.0;
-    body.terrain_height_offset_m = (!info.height_dir.empty()) ? std::max(0.0, info.height_offset_m) : 0.0;
+    body.terrain_height_offset_m = (!info.height_dir.empty()) ? info.height_offset_m : 0.0;
     body.terrain_detail_normal_dir = info.detail_normal_dir;
     body.terrain_detail_normal_strength = info.detail_normal_strength;
     body.terrain_cavity_dir = info.cavity_dir;
@@ -501,6 +681,10 @@ PlanetSystem::PlanetBody *PlanetSystem::create_terrain_planet(const TerrainPlane
     body.terrain_specular_dir = info.specular_dir;
     body.specular_strength = info.specular_strength;
     body.specular_roughness = info.specular_roughness;
+    body.rock_detail = info.rock_detail;
+    body.relief_scale_m = info.relief_scale_m;
+    body.relief_strength = info.relief_strength;
+    body.plain_roughness_strength = info.plain_roughness_strength;
 
     if (_context && _context->assets)
     {
@@ -510,8 +694,38 @@ PlanetSystem::PlanetBody *PlanetSystem::create_terrain_planet(const TerrainPlane
         const GLTFMetallic_Roughness::MaterialConstants mc =
                 planet_helpers::make_planet_constants(info.base_color, info.metallic, info.roughness, info.emission_factor);
         body.material = assets->createMaterialFromConstants(asset_name, mc, MaterialPass::MainColor);
+
+        if (_context->textures && _context->getSamplers() && !info.cloud_deck.albedo_dir.empty())
+        {
+            for (const auto face : k_cube_faces)
+            {
+                TextureCache::TextureKey key{};
+                key.path = assets->assetPath(fmt::format("{}/{}.ktx2", info.cloud_deck.albedo_dir,
+                                                        planet::cube_face_name(face)));
+                key.srgb = true;
+                const size_t i = static_cast<size_t>(face);
+                const VkSampler sampler = _context->getSamplers()->linearClampEdge();
+                body.cloud_faces[i] = _context->textures->request(key, sampler);
+                key.maxDimension = lod_tier_dim(0, _context->textures->maxUploadDimension());
+                body.cloud_previews[i] = _context->textures->request(key, sampler);
+            }
+        }
+
+        if (_context->textures && _context->getSamplers() && !info.bathymetry_path.empty())
+        {
+            TextureCache::TextureKey key{};
+            key.path = assets->assetPath(info.bathymetry_path);
+            key.channels = TextureCache::TextureKey::ChannelsHint::R;
+            std::error_code error;
+            if (std::filesystem::is_regular_file(key.path, error))
+            {
+                body.bathymetry_handle = _context->textures->request(key, _context->getSamplers()->linearRepeatClampEdge());
+            }
+        }
     }
 
+    assign_rings(body, info.rings);
+    _body_indices.emplace(body.name, _bodies.size());
     _bodies.push_back(std::move(body));
     return &_bodies.back();
 }
@@ -579,6 +793,11 @@ bool PlanetSystem::destroy_planet(std::string_view name)
     }
     _terrain_states.erase(std::string{name});
 
+    if (it->terrain && _context && _context->assets)
+    {
+        _context->assets->removeMaterialBuffer(fmt::format("Planet_{}_TerrainMaterial", it->name),
+                _context->currentFrame ? &_context->currentFrame->_deletionQueue : nullptr);
+    }
     if (it->mesh && _context && _context->assets)
     {
         AssetManager *assets = _context->assets;
@@ -592,7 +811,10 @@ bool PlanetSystem::destroy_planet(std::string_view name)
         }
     }
 
-    _bodies.erase(it);
+    _ring_atlas.release(it->ring_slot);
+    _body_indices.erase(it->name);
+    for (auto next = _bodies.erase(it); next != _bodies.end(); ++next)
+        _body_indices[next->name] = static_cast<std::size_t>(next - _bodies.begin());
     return true;
 }
 
@@ -603,6 +825,11 @@ void PlanetSystem::clear_planets(bool destroy_mesh_assets)
         AssetManager *assets = _context->assets;
         for (const PlanetBody &b: _bodies)
         {
+            if (b.terrain)
+            {
+                assets->removeMaterialBuffer(fmt::format("Planet_{}_TerrainMaterial", b.name),
+                        _context->currentFrame ? &_context->currentFrame->_deletionQueue : nullptr);
+            }
             if (!b.mesh) continue;
             if (_context->currentFrame)
             {
@@ -667,14 +894,24 @@ void PlanetSystem::clear_planets(bool destroy_mesh_assets)
     }
     _terrain_states.clear();
 
+    _body_indices.clear();
     _bodies.clear();
+    _ring_atlas.release_all();
 }
 
 bool PlanetSystem::set_planet_center(std::string_view name, const WorldVec3 &center_world)
 {
     PlanetBody *b = find_body_by_name(name);
     if (!b) return false;
-    b->center_world = center_world;
+    b->position = StellarPosition(center_world);
+    return true;
+}
+
+bool PlanetSystem::set_planet_spin(std::string_view name, double angle_rad)
+{
+    PlanetBody *body = find_body_by_name(name);
+    if (!body || !std::isfinite(angle_rad)) return false;
+    body->set_spin_angle(angle_rad);
     return true;
 }
 
@@ -752,21 +989,116 @@ const PlanetSystem::PlanetBody *PlanetSystem::find_terrain_body() const
 
 void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_context)
 {
-    if (!_enabled)
+    if (!_enabled || !_context)
     {
         return;
     }
 
-    const WorldVec3 origin_world = scene.get_world_origin();
+    const auto &render_origin = scene.render_origin();
+    const auto &scene_data = scene.getSceneData();
+    const WorldVec3 camera_local = scene.getMainCamera().world_position().relative_to(render_origin);
+    const glm::dmat3 world_to_view(scene_data.view);
+    const auto frustum = scene::frustum::extract_clip_planes(scene_data.viewproj);
+    const double focal_px = std::abs(scene_data.proj[1][1]) * _context->getDrawExtent().height * 0.5;
+    const double near_z = scene_data.proj[3][2];
+    const PlanetBody *sun = scene_data.sunPositionRadius.w > 0.0f
+            ? find_body_by_name(scene.getSunlightBody()) : nullptr;
+    std::vector<double> diameters(_bodies.size(), INFINITY);
+
+    for (size_t i = 0; i < _bodies.size(); ++i)
+    {
+        PlanetBody &body = _bodies[i];
+        body.sky_visible = body.in_view() && !body.distance_lod;
+        if (!body.distance_lod || !body.in_view())
+        {
+            continue;
+        }
+
+        if (body.stream_height && glm::distance(body.center_world(), scene.getMainCamera().position_world) < 32.0 * ASTRONOMICAL_UNIT_M)
+        {
+            if (auto *state = get_or_create_terrain_state(body.name))
+                ensure_terrain_height_maps(*state, body);
+        }
+        const glm::vec3 center_local(body.position.relative_to(render_origin));
+        const double cloud_top = body.cloud_deck.albedo_dir.empty() ? 0.0
+                : body.cloud_deck.base_m + body.cloud_deck.thickness_m;
+        if (!scene::frustum::intersects_sphere(frustum, center_local, static_cast<float>(body.radius_m + cloud_top)))
+        {
+            diameters[i] = 0.0;
+            continue;
+        }
+        const glm::dvec3 to_body = body.position.relative_to(render_origin) - camera_local;
+        const glm::dvec3 view_center = world_to_view * to_body;
+        const double depth = -view_center.z;
+        const double distance = glm::length(to_body);
+        // Angular size keeps the display stage stable as the camera turns.
+        const double diameter_px = 2.0 * focal_px * body.radius_m / std::max(distance, near_z);
+        diameters[i] = diameter_px;
+        body.sky_visible = diameter_px > 2.0;
+        if (diameter_px < 4.0 && depth > near_z + body.radius_m)
+        {
+            const glm::vec3 ndc{
+                view_center.x * scene_data.proj[0][0] / depth,
+                view_center.y * scene_data.proj[1][1] / depth,
+                near_z / (depth - body.radius_m),
+            };
+            // Fade the faintest points and use the same cutoff for their cursor targets.
+            constexpr float min_flux = 0.001f;
+            glm::vec3 radiance{};
+            if (body.stellar)
+            {
+                const double flux = std::min(8.0, body.apparent_flux(distance));
+                radiance = body.stellar_color * static_cast<float>(flux * (1.0 - glm::smoothstep(1.0, 4.0, diameter_px)));
+            }
+            else
+            {
+                const PlanetBody *host = body.host_star.empty() ? sun : find_body_by_name(body.host_star);
+                glm::dvec3 sun_dir = -glm::dvec3(scene_data.sunlightDirection);
+                glm::vec3 light = scene.getSunlightColor() * scene.getSunlightIntensity();
+                double incident_flux = 0.25 * diameter_px * diameter_px;
+                if (host)
+                {
+                    const glm::dvec3 to_sun = host->position.relative_to(body.position);
+                    const double sun_distance = glm::length(to_sun);
+                    if (sun_distance > 0.0) sun_dir = to_sun / sun_distance;
+                    // Reflected/star flux ratio is Ag * phase * (planet radius / orbital distance)^2.
+                    // Evaluate the host flux at the planet-to-observer distance, also valid up close.
+                    const double ratio = body.radius_m / std::max(sun_distance, host->radius_m);
+                    incident_flux = host->apparent_flux(distance) * ratio * ratio;
+                    light = host->stellar_color;
+                    const glm::dvec3 to_host = host->position.relative_to(render_origin) - camera_local;
+                    const double host_distance = glm::length(to_host);
+                    if (diameter_px <= 2.0 && host_distance > host->radius_m && glm::dot(to_body, to_host) > 0.0)
+                    {
+                        const double separation = focal_px * glm::length(glm::cross(to_body / distance, to_host / host_distance));
+                        const double stellar_radius_px = focal_px * host->radius_m / host_distance;
+                        incident_flux *= glm::smoothstep(stellar_radius_px + 1.5, stellar_radius_px + 3.5, separation);
+                    }
+                }
+                const double phase_cos = std::clamp(glm::dot(-to_body / distance, sun_dir), -1.0, 1.0);
+                const double angle = std::acos(phase_cos);
+                const double phase = std::max(0.0, (std::sin(angle) + (std::numbers::pi - angle) * phase_cos) / std::numbers::pi);
+                const double weight = 1.0 - glm::smoothstep(2.0, 4.0, diameter_px);
+                const bool textured = !body.terrain_albedo_dir.empty() || !body.terrain_albedo_preview_dir.empty();
+                const auto albedo = body.optics.albedo != glm::vec3(0.0f) ? body.optics.albedo
+                        : glm::vec3(body.base_color) * (textured ? 0.30f : 1.0f);
+                radiance = albedo * light * static_cast<float>(weight * std::min(8.0, phase * incident_flux));
+            }
+            const float brightness = glm::dot(radiance, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+            if (brightness > min_flux)
+            {
+                body.sky_visible = true;
+                // HDR calibration for an unresolved solar twin at one light-year, shared by reflected light.
+                constexpr float point_intensity = 16.0f;
+                const float fade = glm::smoothstep(min_flux, 3.0f * min_flux, brightness);
+                draw_context.PlanetPoints.push_back({ndc, radiance * (point_intensity * fade)});
+            }
+        }
+    }
 
     // Terrain bodies: quadtree patches (each terrain planet has independent cache/state).
     {
         using Clock = std::chrono::steady_clock;
-
-        if (_context == nullptr)
-        {
-            return;
-        }
 
         if (_earth_patch_cache_dirty)
         {
@@ -775,11 +1107,27 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
         }
 
         const VkExtent2D logical_extent = _context->getLogicalRenderExtent();
-        const WorldVec3 cam_world = scene.getMainCamera().position_world;
 
-        for (PlanetBody &body: _bodies)
+        for (size_t i = 0; i < _bodies.size(); ++i)
         {
-            if (!body.terrain || !body.visible || !body.material)
+            PlanetBody &body = _bodies[i];
+            const double diameter_px = diameters[i];
+            if (body.stream_height && glm::distance(body.center_world(), scene.getMainCamera().position_world) > 64.0 * ASTRONOMICAL_UNIT_M)
+            {
+                if (auto *state = find_terrain_state(body.name); state && !state->bound_height_dir.empty() &&
+                    (!state->height_job.valid() || state->height_job.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+                {
+                    clear_terrain_patch_cache(*state);
+                    clear_terrain_materials(*state);
+                    state->height_job = {};
+                    state->requested_height_dir.clear();
+                    state->bound_height_dir.clear();
+                    state->height_faces = {};
+                    state->height_faces_snapshot.reset();
+                    state->debug_stats = {};
+                }
+            }
+            if (!body.terrain || !body.in_view() || !body.material || diameter_px <= 2.0)
             {
                 continue;
             }
@@ -811,26 +1159,39 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
             state->quadtree.set_settings(effective_quadtree_settings);
 
             const Clock::time_point t_q0 = Clock::now();
-            state->quadtree.update(body.center_world,
+            const WorldVec3 center_local = body.position.relative_to(render_origin);
+            state->quadtree.update(center_local,
+                                   body.body_to_world,
                                    body.radius_m,
-                                   std::max(0.0, body.terrain_height_offset_m + body.terrain_height_max_m),
-                                   cam_world,
-                                   origin_world,
+                                   body.terrain_height_offset_m,
+                                   body.terrain_height_offset_m + body.terrain_height_max_m,
+                                   camera_local,
+                                   WorldVec3(0.0),
                                    scene.getSceneData(),
                                    logical_extent,
                                    effective_patch_resolution,
-                                   &state->height_faces);
+                                   &state->height_faces,
+                                   body.polar_scale());
             const Clock::time_point t_q1 = Clock::now();
 
-            const glm::vec3 body_center_local = world_to_local(body.center_world, origin_world);
-            ensure_terrain_face_materials(*state, body, body_center_local);
+            const glm::vec3 body_center_local(center_local);
+            // Ground texels keep growing while descending even after the disk fills the screen.
+            const double surface_distance = std::max(glm::distance(camera_local, center_local) - body.radius_m, near_z);
+            const double texture_pixels = 2.0 * focal_px * body.radius_m / surface_distance;
+            ensure_terrain_face_materials(*state, body, texture_pixels);
+            const bool ocean_enabled = _context->renderer.ocean && !body.terrain_specular_dir.empty() &&
+                                       body.specular_strength > 0.0f;
             if (_context->textures)
             {
+                if (ocean_enabled && body.bathymetry_handle != TextureCache::InvalidHandle)
+                {
+                    _context->textures->markUsed(body.bathymetry_handle, _context->frameIndex);
+                }
                 for (const MaterialInstance &mat: state->face_materials)
                 {
                     if (mat.materialSet != VK_NULL_HANDLE)
                     {
-                        _context->textures->markSetUsed(mat.materialSet, _context->frameIndex);
+                        _context->textures->markMaterialUsed(mat, _context->frameIndex);
                     }
                 }
             }
@@ -883,7 +1244,7 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
 
             std::vector<planet::PatchKey> scratch_keys;
             scratch_keys.reserve(32u);
-            append_pinned_patch_keys(k_pinned_patch_level, scratch_keys);
+            append_pinned_patch_keys(body.distance_lod ? 0u : k_pinned_patch_level, scratch_keys);
             for (const planet::PatchKey &key: scratch_keys)
             {
                 enqueue_patch(key);
@@ -978,6 +1339,7 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
                 }
             }
 
+            const uint32_t first_patch_id = draw_context.nextID;
             for (uint32_t idx: ready_patch_indices)
             {
                 if (idx >= state->patches.size())
@@ -1006,10 +1368,13 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
                     continue;
                 }
 
-                const WorldVec3 patch_center_world =
-                        body.center_world + patch.patch_center_dir * body.radius_m;
-                const glm::vec3 patch_center_local = world_to_local(patch_center_world, origin_world);
-                const glm::mat4 transform = glm::translate(glm::mat4(1.0f), patch_center_local);
+                // Patches are built on the equatorial sphere; the body-frame scale makes the ellipsoid.
+                const glm::dvec3 shape_scale = body.shape_scale();
+                const WorldVec3 patch_center =
+                        center_local + (body.body_to_world * (shape_scale * patch.patch_center_dir)) * body.radius_m;
+                const glm::vec3 patch_center_local(patch_center);
+                const glm::mat4 transform = make_trs_matrix(patch_center_local, glm::quat(body.body_to_world),
+                                                            glm::vec3(shape_scale));
 
                 Bounds b{};
                 b.origin = patch.bounds_origin;
@@ -1026,6 +1391,7 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
                 obj.material = material;
                 obj.bounds = b;
                 obj.transform = transform;
+                obj.planet_center_local = body_center_local;
                 // Planet terrain patches are not meaningful RT occluders; skip BLAS/TLAS builds.
                 obj.sourceMesh = nullptr;
                 obj.pickBVH = patch.pick_bvh.get();
@@ -1036,15 +1402,11 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
 
                 draw_context.OpaqueSurfaces.push_back(obj);
 
-                const bool ocean_enabled = !body.terrain_specular_dir.empty() && (body.specular_strength > 0.0f);
                 if (ocean_enabled)
                 {
                     OceanRenderObject ocean{};
                     ocean.surface = obj;
-                    // Terrain patches append inward skirts after the base grid to hide land
-                    // cracks. When reprojected to a constant sea-level sphere those skirt
-                    // triangles collapse onto edge vertices and become visible as quadtree
-                    // stair-steps, especially once sea level is normalized to height 0.
+                    // The inward-facing crack skirts are not water surfaces.
                     const uint32_t ocean_index_count = ocean_patch_index_count(state->patch_index_resolution);
                     if (ocean_index_count > 0u)
                     {
@@ -1052,9 +1414,14 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
                     }
                     ocean.body_center_local = body_center_local;
                     ocean.sea_level_radius = static_cast<float>(body.radius_m + body.terrain_height_offset_m);
-                    ocean.shell_offset = ocean_shell_offset_m(body.radius_m);
+                    ocean.bathymetry_handle = body.bathymetry_handle;
                     draw_context.OceanSurfaces.push_back(ocean);
                 }
+            }
+            if (!body.cloud_deck.albedo_dir.empty())
+            {
+                const uint32_t id = draw_context.nextID > first_patch_id ? first_patch_id : 0u;
+                emit_cloud_deck(*_context, body, body_center_local, diameter_px, id, draw_context);
             }
             const Clock::time_point t_emit1 = Clock::now();
 
@@ -1082,26 +1449,28 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
         }
     }
 
-    // Other bodies (moon): regular mesh instances.
-    for (size_t body_index = 0; body_index < _bodies.size(); ++body_index)
+    for (size_t i = 0; i < _bodies.size(); ++i)
     {
-        PlanetBody &b = _bodies[body_index];
-
-        if (b.terrain)
+        PlanetBody &b = _bodies[i];
+        if (b.terrain || !b.in_view() || !b.mesh || b.mesh->surfaces.empty() ||
+            b.name == scene.getSunlightBody() || diameters[i] <= 2.0)
         {
             continue;
         }
 
-        if (!b.visible || !b.mesh || b.mesh->surfaces.empty())
+        const glm::vec3 t_local = glm::vec3(b.position.relative_to(render_origin));
+        const float radius = static_cast<float>(b.radius_m);
+        const float sphere_weight = glm::smoothstep(2.0f, 4.0f, static_cast<float>(diameters[i]));
+        if (sphere_weight <= 0.0f)
         {
             continue;
         }
-
-        const glm::vec3 t_local = world_to_local(b.center_world, origin_world);
-        const float r = static_cast<float>(b.radius_m);
-        const glm::vec3 s = glm::vec3(r * 2.0f); // primitive sphere radius is 0.5
-        const glm::quat q = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
-        const glm::mat4 transform = make_trs_matrix(t_local, q, s);
+        const float r = radius * std::sqrt(sphere_weight);
+        // Keep the physical bounds even while the visible sphere fades in.
+        const float bounds_scale = sphere_weight < 1.0f ? std::nextafter(radius / r, INFINITY) : 1.0f;
+        glm::vec3 s = glm::vec3(r * 2.0f); // primitive sphere radius is 0.5
+        s.y *= static_cast<float>(b.polar_scale());
+        const glm::mat4 transform = make_trs_matrix(t_local, glm::quat(b.body_to_world), s);
 
         uint32_t surface_index = 0;
         for (const GeoSurface &surf: b.mesh->surfaces)
@@ -1114,7 +1483,9 @@ void PlanetSystem::update_and_emit(const SceneManager &scene, DrawContext &draw_
             obj.vertexBufferAddress = b.mesh->meshBuffers.vertexBufferAddress;
             obj.material = surf.material ? &surf.material->data : nullptr;
             obj.bounds = surf.bounds;
+            obj.bounds.sphereRadius *= bounds_scale;
             obj.transform = transform;
+            obj.planet_center_local = t_local;
             obj.sourceMesh = b.mesh.get();
             obj.surfaceIndex = surface_index++;
             obj.objectID = draw_context.nextID++;

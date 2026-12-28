@@ -30,8 +30,8 @@ namespace
     static_assert(sizeof(OrbitPlotPushConstants) >= 88);
     static_assert((sizeof(OrbitPlotPushConstants) % 4) == 0);
 
-    constexpr const char *k_orbit_vert = "debug_lines.vert.spv";
-    constexpr const char *k_orbit_frag = "debug_lines.frag.spv";
+    constexpr const char *k_orbit_vert = "debug/debug_lines.vert.spv";
+    constexpr const char *k_orbit_frag = "debug/debug_lines.frag.spv";
 
     constexpr const char *k_ldr_depth = "orbit_lines.ldr.depth";
     constexpr const char *k_ldr_overlay = "orbit_lines.ldr.overlay";
@@ -67,7 +67,7 @@ void OrbitPlotPass::init(EngineContext *context)
         return;
     }
 
-    const VkFormat ldr_format = _context->getSwapchain()->swapchainImageFormat();
+    const VkFormat ldr_format = SwapchainManager::sdr_format;
     const VkFormat hdr_format = _context->getSwapchain()->drawImage().imageFormat;
     const VkFormat depth_format = _context->getSwapchain()->depthImage().imageFormat;
 
@@ -288,7 +288,9 @@ void OrbitPlotPass::draw_orbit_plot(VkCommandBuffer cmd,
         return;
     }
 
+    const glm::mat4 viewproj = ctx_local->getSceneData().viewproj;
     plot->write_line_vertices(origin_world,
+                              viewproj,
                               reinterpret_cast<OrbitPlotVertex *>(slot.buffer.info.pMappedData),
                               depth_vertex_count,
                               overlay_vertex_count);
@@ -300,7 +302,7 @@ void OrbitPlotPass::draw_orbit_plot(VkCommandBuffer cmd,
     const VkDeviceAddress addr = vkGetBufferDeviceAddress(dm->device(), &addr_info);
 
     OrbitPlotPushConstants pc{};
-    pc.viewproj = ctx_local->getSceneData().viewproj;
+    pc.viewproj = glm::mat4(1.0f);
     pc.vertex_buffer = addr;
     const VkExtent2D extent = ctx_local->getDrawExtent();
     const float width_px = std::clamp(plot->settings().line_width_px, 1.0f, 8.0f);

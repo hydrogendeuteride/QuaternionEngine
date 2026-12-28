@@ -108,6 +108,7 @@ public:
 
     VkPipeline getPipeline() const { return pipeline; }
     VkPipelineLayout getLayout() const { return layout; }
+    VkDescriptorSetLayout getDescriptorLayout() const { return descriptorLayout; }
 
 private:
     friend class ComputeManager;
@@ -135,6 +136,7 @@ public:
     void cleanup();
 
     bool registerPipeline(const std::string &name, const ComputePipelineCreateInfo &createInfo);
+    ComputePipeline buildPipeline(const ComputePipelineCreateInfo &createInfo);
 
     bool createComputePipeline(const std::string &name, const ComputePipelineCreateInfo &createInfo) {
         return registerPipeline(name, createInfo);
@@ -198,7 +200,7 @@ private:
     std::unordered_map<std::string, ComputeInstance> instances;
 
     bool createPipeline(const std::string &name, const ComputePipelineCreateInfo &createInfo);
-    VkDescriptorSet allocateDescriptorSet(const ComputePipeline &pipeline, const std::vector<ComputeBinding> &bindings);
+    VkDescriptorSet allocateDescriptorSet(VkCommandBuffer cmd, const ComputePipeline &pipeline);
     void updateDescriptorSet(VkDescriptorSet descriptorSet, const std::vector<ComputeBinding> &bindings);
     void insertBarriers(VkCommandBuffer cmd, const ComputeDispatchInfo &dispatchInfo);
 };

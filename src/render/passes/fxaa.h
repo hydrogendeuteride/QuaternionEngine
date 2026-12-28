@@ -9,7 +9,7 @@ class RenderGraph;
 class RGPassResources;
 
 // Simple post-process anti-aliasing pass (FXAA-like).
-// Operates on the LDR tonemapped image and outputs a smoothed LDR image.
+// Preserves the format of the tonemapped image.
 class FxaaPass final : public IRenderPass
 {
 public:

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "collision_shape.h"
+#include "mass_properties.h"
 #include <glm/vec3.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <cstdint>
@@ -33,6 +34,7 @@ namespace Physics
         constexpr uint32_t Projectile = 6;
         constexpr uint32_t Trigger = 7;
         constexpr uint32_t Debris = 8;
+        constexpr uint32_t Missile = 9;
         constexpr uint32_t Count = 16;
     }
 
@@ -58,6 +60,8 @@ namespace Physics
         // Physical properties
         float mass = 1.0f; // Only used for dynamic bodies
         bool has_explicit_mass = false; // true when the caller intentionally overrides total body mass
+        MassProperties mass_properties{};
+        bool has_explicit_mass_properties = false;
         float friction = 0.5f;
         float restitution = 0.0f; // Bounciness (0 = no bounce, 1 = perfect bounce)
         float linear_damping = 0.0f;
@@ -67,6 +71,7 @@ namespace Physics
         uint32_t layer = Layer::Default;
 
         // Flags
+        bool continuous_collision = false; // Linear cast CCD for fast local motion
         bool is_sensor = false; // Trigger volume, no physical response
         bool start_active = true; // Start awake (dynamic bodies only)
         bool allow_sleeping = true; // Can go to sleep when at rest
@@ -136,6 +141,19 @@ namespace Physics
         {
             mass = m;
             has_explicit_mass = true;
+            has_explicit_mass_properties = false;
+            return *this;
+        }
+
+        BodySettings &set_mass_properties(const MassProperties &value)
+        {
+            mass_properties = value;
+            has_explicit_mass_properties = value.valid();
+            if (has_explicit_mass_properties)
+            {
+                mass = static_cast<float>(value.mass_kg);
+                has_explicit_mass = true;
+            }
             return *this;
         }
 

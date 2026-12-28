@@ -70,6 +70,8 @@ int compute_cloud_segments(vec3 camLocal,
     return count;
 }
 
+// Transform the camera-relative displacement for raster depth. Subtracting two
+// sphere-space points can erase a nearby ship when the planet is far away.
 bool compute_primary_ray_bounds(vec3 camLocal,
                                 vec3 rd,
                                 vec3 center,
@@ -90,18 +92,17 @@ bool compute_primary_ray_bounds(vec3 camLocal,
     vec4 posSample = texture(posTex, inUV);
     if (posSample.w > 0.0)
     {
-        float tRaster = dot(posSample.xyz - camLocal, rd);
+        float tRaster = dot(shape_to_sphere(posSample.xyz - inCamLocal), rd);
         if (tRaster > 0.0)
         {
+            posSample.xyz = sphere_point(posSample.xyz);
             bool isPlanet = (posSample.w > 1.5) && pos_sample_matches_selected_planet_shell(posSample.xyz, center, planetRadius);
             if (isPlanet)
             {
-                float tSea;
-                if (gbuffer_pixel_is_ocean(posSample.w) &&
-                    solve_ocean_depth(camLocal, rd, center, planetRadius, tSea))
+                if (gbuffer_pixel_has_ocean_surface(posSample.w))
                 {
                     float surfEps = max(1.0, 0.5 * max(pc.jitter_params.y, 1.0));
-                    tEnd = min(tEnd, max(tStart, tSea - surfEps));
+                    tEnd = min(tEnd, max(tStart, tRaster - surfEps));
                 }
                 else
                 {
@@ -136,9 +137,8 @@ bool compute_primary_ray_bounds(vec3 camLocal,
                     }
 
                     float rasterWeight = compute_planet_raster_depth_weight(camLocal, center, planetRadius);
-                    float tResolved = mix(tAnalytic, min(tRaster, tAnalytic), rasterWeight);
-                    float surfEps = max(1.0, 0.5 * max(pc.jitter_params.y, 1.0));
-                    tEnd = min(tEnd, max(tStart, tResolved - surfEps));
+                    float tResolved = mix(tAnalytic, tRaster, rasterWeight);
+                    tEnd = min(tEnd, max(tStart, tResolved));
                 }
             }
             else
@@ -171,18 +171,17 @@ bool compute_primary_ray_bounds_fast(vec3 camLocal,
     vec4 posSample = texture(posTex, inUV);
     if (posSample.w > 0.0)
     {
-        float tRaster = dot(posSample.xyz - camLocal, rd);
+        float tRaster = dot(shape_to_sphere(posSample.xyz - inCamLocal), rd);
         if (tRaster > 0.0)
         {
+            posSample.xyz = sphere_point(posSample.xyz);
             bool isPlanet = (posSample.w > 1.5) && pos_sample_matches_selected_planet_shell(posSample.xyz, center, planetRadius);
             if (isPlanet)
             {
-                float tSea;
-                if (gbuffer_pixel_is_ocean(posSample.w) &&
-                    solve_ocean_depth(camLocal, rd, center, planetRadius, tSea))
+                if (gbuffer_pixel_has_ocean_surface(posSample.w))
                 {
                     float surfEps = max(1.0, 0.5 * max(pc.jitter_params.y, 1.0));
-                    tEnd = min(tEnd, max(tStart, tSea - surfEps));
+                    tEnd = min(tEnd, max(tStart, tRaster - surfEps));
                 }
                 else
                 {
@@ -227,9 +226,8 @@ bool compute_primary_ray_bounds_fast(vec3 camLocal,
                     }
 
                     float rasterWeight = compute_planet_raster_depth_weight(camLocal, center, planetRadius);
-                    float tResolved = mix(tAnalytic, min(tRaster, tAnalytic), rasterWeight);
-                    float surfEps = max(1.0, 0.5 * max(pc.jitter_params.y, 1.0));
-                    tEnd = min(tEnd, max(tStart, tResolved - surfEps));
+                    float tResolved = mix(tAnalytic, tRaster, rasterWeight);
+                    tEnd = min(tEnd, max(tStart, tResolved));
                 }
             }
             else
@@ -262,18 +260,27 @@ bool compute_primary_ray_bounds_cloud_hybrid(vec3 camLocal,
     vec4 posSample = texture(posTex, inUV);
     if (posSample.w > 0.0)
     {
-        float tRaster = dot(posSample.xyz - camLocal, rd);
+        float tRaster = dot(shape_to_sphere(posSample.xyz - inCamLocal), rd);
         if (tRaster > 0.0)
         {
+            posSample.xyz = sphere_point(posSample.xyz);
             bool isPlanet = (posSample.w > 1.5) && pos_sample_matches_selected_planet_shell(posSample.xyz, center, planetRadius);
             if (isPlanet)
             {
-                float tSea;
-                if (gbuffer_pixel_is_ocean(posSample.w) &&
-                    solve_ocean_depth(camLocal, rd, center, planetRadius, tSea))
+                if (gbuffer_pixel_has_ocean_surface(posSample.w))
                 {
                     float surfEps = max(1.0, 0.5 * max(pc.jitter_params.y, 1.0));
-                    tEnd = min(tEnd, max(tStart, tSea - surfEps));
+                    // A low-resolution pixel can read a neighboring full-resolution ray.
+                    // Intersect this ray with the sampled water elevation.
+                    float nearWater;
+                    float farWater;
+                    float waterRadius = length(posSample.xyz - center);
+                    if (ray_sphere_intersect(camLocal, rd, center, waterRadius, nearWater, farWater) &&
+                        nearWater > 0.0)
+                    {
+                        tRaster = nearWater;
+                    }
+                    tEnd = min(tEnd, max(tStart, tRaster - surfEps));
                 }
                 else
                 {
@@ -349,9 +356,8 @@ bool compute_primary_ray_bounds_cloud_hybrid(vec3 camLocal,
                     }
 
                     float rasterWeight = compute_planet_raster_depth_weight(camLocal, center, planetRadius);
-                    float tResolved = mix(tAnalytic, min(tRaster, tAnalytic), rasterWeight);
-                    float surfEps = max(1.0, 0.5 * max(pc.jitter_params.y, 1.0));
-                    tEnd = min(tEnd, max(tStart, tResolved - surfEps));
+                    float tResolved = mix(tAnalytic, tRaster, rasterWeight);
+                    tEnd = min(tEnd, max(tStart, tResolved));
                 }
             }
             else

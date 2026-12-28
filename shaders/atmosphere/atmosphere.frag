@@ -23,6 +23,10 @@ layout(set = 1, binding = 11) uniform sampler2D planetHeightTexPY;
 layout(set = 1, binding = 12) uniform sampler2D planetHeightTexNY;
 layout(set = 1, binding = 13) uniform sampler2D planetHeightTexPZ;
 layout(set = 1, binding = 14) uniform sampler2D planetHeightTexNZ;
+layout(set = 1, binding = 15) uniform sampler2D skyViewLutTex;
+layout(set = 1, binding = 16) uniform sampler2D skyViewOpticalDepthLutTex;
+layout(set = 1, binding = 17) uniform sampler3D aerialLutTex;
+layout(set = 1, binding = 18) uniform sampler3D aerialOpticalDepthLutTex;
 
 layout(push_constant) uniform AtmospherePush
 {
@@ -31,14 +35,23 @@ layout(push_constant) uniform AtmospherePush
     vec4 beta_rayleigh;
     vec4 beta_mie;
     vec4 jitter_params;
-    vec4 terrain_params;
+    vec4 terrain_params; // xy: terrain, z: blue Mie g, w: cloud type bias
     vec4 cloud_layer;
     vec4 cloud_params;
-    vec4 cloud_color;
+    vec4 cloud_animation; // xy: evolution periods, z: step scale, w: twilight glow reduction
+    vec4 cloud_optics;   // rgb: lighting tint, w: extinction (1/m)
     ivec4 misc;
+    vec4 body_to_world;
+    vec4 detached_haze;
+    vec4 body_shape; // xyz: unit pole, w: polar / equatorial radius
+    vec4 haze_band;  // xy: |sin latitude| where the polar haze starts and saturates, z: equator share
 } pc;
 
+#include "atmosphere/include/body_shape.glsl"
+
 #include "atmosphere/include/common.glsl"
+#include "atmosphere/include/sky_view_lut.glsl"
+#include "atmosphere/include/aerial_lut.glsl"
 
 bool segment_valid(vec2 seg)
 {
@@ -73,6 +86,201 @@ int normalize_resolved_segments(vec4 resolvedSegments,
     return (valid0 ? 1 : 0) + (valid1 ? 1 : 0);
 }
 
+vec3 render_sky_view_lut(vec3 baseColor,
+                         vec3 camLocal,
+                         vec3 rd,
+                         vec3 center,
+                         vec3 sunDir,
+                         vec3 sunCol,
+                         float atmIntensity,
+                         vec3 betaRA,
+                         vec3 betaM,
+                         float Hr,
+                         float Hm)
+{
+    float groundRadius = atmosphere_ground_radius(pc.planet_center_radius.w, pc.terrain_params.y);
+    vec2 skyUv = sky_view_lut_uv(camLocal, center, groundRadius, rd, sunDir);
+    vec3 scatterAtm = textureLod(skyViewLutTex, skyUv, 0.0).rgb;
+    vec2 airMass = textureLod(skyViewOpticalDepthLutTex, skyUv, 0.0).rg;
+    vec3 transmittance = exp(-(betaRA * (airMass.x * Hr) + betaM * (airMass.y * Hm)));
+    return baseColor * transmittance + scatterAtm * (sunCol * atmIntensity);
+}
+
+vec3 render_aerial_lut(vec3 baseColor,
+                       vec3 camLocal,
+                       vec3 rd,
+                       vec3 center,
+                       vec3 sunCol,
+                       float atmIntensity,
+                       vec3 betaRA,
+                       vec3 betaM,
+                       float Hr,
+                       float Hm,
+                       float atmRadius,
+                       float tFrag)
+{
+    float tBegin;
+    float tSpan;
+    float groundRadius = atmosphere_ground_radius(pc.planet_center_radius.w, pc.terrain_params.y);
+    if (!aerial_lut_span(camLocal, rd, center, groundRadius, atmRadius, tBegin, tSpan))
+    {
+        return baseColor;
+    }
+
+    float w = aerial_lut_w(tFrag, tBegin, tSpan);
+    vec3 scatterAtm = aerial_lut_sample(aerialLutTex, inUV, w).rgb;
+    vec2 airMass = aerial_lut_sample(aerialOpticalDepthLutTex, inUV, w).rg;
+    vec3 transmittance = exp(-(betaRA * (airMass.x * Hr) + betaM * (airMass.y * Hm)));
+    return baseColor * transmittance + scatterAtm * (sunCol * atmIntensity);
+}
+
+float aerial_horizon_march_weight(vec3 camLocal, vec3 rd, vec3 center, float planetRadius)
+{
+    vec3 up = sky_view_safe_up(camLocal, center);
+    float mu = clamp(dot(normalize(rd), up), -1.0, 1.0);
+    float horizonMu = sky_view_horizon_mu(camLocal, center, planetRadius);
+    float band = max(4.0 / AERIAL_LUT_RES, 4.0 * fwidth(mu));
+    float d = abs(mu - horizonMu);
+    return 1.0 - smoothstep(band, band * 2.0, d);
+}
+
+float detached_haze_march_weight(vec3 camLocal, vec3 rd, vec3 center, float planetRadius)
+{
+    vec3 radial = camLocal - center;
+    if (pc.detached_haze.z <= 0.0 || dot(radial, rd) >= 0.0)
+    {
+        return 0.0;
+    }
+
+    // A narrow layer can fall between rows of the sky-view LUT from orbit.
+    float tangentHeight = length(cross(radial, rd)) - planetRadius;
+    float offset = (tangentHeight - pc.detached_haze.x) / pc.detached_haze.y;
+    return smoothstep(-4.5, -2.5, offset);
+}
+
+vec3 render_aerial_march(vec3 baseColor,
+                         vec3 camLocal,
+                         vec3 rd,
+                         vec3 center,
+                         vec3 sunDir,
+                         vec3 sunCol,
+                         float atmIntensity,
+                         vec3 betaR,
+                         vec3 betaM,
+                         vec3 betaA,
+                         float Hr,
+                         float Hm,
+                         float mieG,
+                         float atmRadius,
+                         float tStart,
+                         float tEnd,
+                         uint eclipseMask,
+                         bool ringShadow)
+{
+    float cosTheta = dot(rd, sunDir);
+
+    MarchParams mp;
+    mp.camLocal = camLocal;
+    mp.rd = rd;
+    mp.center = center;
+    mp.planetRadius = pc.planet_center_radius.w;
+    mp.atmRadius = atmRadius;
+    mp.Hr = Hr;
+    mp.Hm = Hm;
+    mp.betaR = betaR;
+    mp.betaM = betaM;
+    mp.betaA = betaA;
+    mp.sunDir = sunDir;
+    mp.eclipseMask = eclipseMask;
+    mp.ringShadow = ringShadow;
+    mp.phaseR = phase_rayleigh(cosTheta);
+    mp.phaseM = phase_mie(cosTheta, mieG, pc.terrain_params.z);
+    mp.phaseC = vec3(0.0);
+    mp.jitter = resolve_jitter_sample(inUV);
+    mp.atmActive = true;
+    mp.cloudsActive = false;
+    mp.cloudFlipV = false;
+    mp.cloudWindHeading = vec2(1.0, 0.0);
+    mp.cloudWindSC = vec2(0.0, 1.0);
+    mp.cloudEvolution = vec4(0.0);
+    mp.cloudExtinction = max(pc.cloud_optics.w, 1.0e-6);
+    mp.cloudRTop = 0.0;
+    mp.cloudOverlayRotSC = vec2(0.0, 1.0);
+    mp.cloudSunColor = vec3(0.0);
+    mp.cloudAmbColor = vec3(0.0);
+    mp.rayDx = vec3(0.0);
+    mp.rayDy = vec3(0.0);
+
+    MarchState state = march_state_init();
+    integrate_segment(tStart, tEnd, clamp(pc.misc.x, 4, 64), false, mp, state);
+
+    vec3 betaRA = betaR + betaA;
+    vec3 transmittance = exp(-(betaRA * state.odR + betaM * state.odM));
+    return baseColor * transmittance + state.scatterAtm * (sunCol * atmIntensity);
+}
+
+vec3 render_clear_atmosphere(vec3 baseColor,
+                                    vec3 camLocal,
+                                    vec3 rd,
+                                    vec3 center,
+                                    vec3 sunDir,
+                                    vec3 sunCol,
+                                    float atmIntensity,
+                                    vec3 betaR,
+                                    vec3 betaM,
+                                    vec3 betaA,
+                                    float Hr,
+                                    float Hm,
+                                    float mieG,
+                                    float atmRadius,
+                                    float tStart,
+                                    float tEnd,
+                                    bool skyPixel,
+                                    float hazeMarchWeight,
+                                    uint eclipseMask,
+                                    bool ringShadow)
+{
+    vec3 betaRA = betaR + betaA;
+    // The clear-sky LUTs lack spatially varying shadows from other bodies and rings.
+    float marchWeight = (eclipseMask != 0u || ringShadow) ? 1.0 :
+        max(hazeMarchWeight, skyPixel ? 0.0 : aerial_horizon_march_weight(camLocal, rd, center, pc.planet_center_radius.w));
+    vec3 lutColor = vec3(0.0);
+    if (marchWeight < 1.0)
+    {
+        if (skyPixel)
+        {
+            return render_sky_view_lut(baseColor, camLocal, rd, center, sunDir, sunCol, atmIntensity,
+                                       betaRA, betaM, Hr, Hm);
+        }
+        lutColor = render_aerial_lut(baseColor, camLocal, rd, center, sunCol, atmIntensity,
+                                     betaRA, betaM, Hr, Hm, atmRadius, tEnd);
+    }
+    if (marchWeight <= 0.0)
+    {
+        return lutColor;
+    }
+
+    vec3 marchColor = render_aerial_march(baseColor,
+                                          camLocal,
+                                          rd,
+                                          center,
+                                          sunDir,
+                                          sunCol,
+                                          atmIntensity,
+                                          betaR,
+                                          betaM,
+                                          betaA,
+                                          Hr,
+                                          Hm,
+                                          mieG,
+                                          atmRadius,
+                                          tStart,
+                                          tEnd,
+                                          eclipseMask,
+                                          ringShadow);
+    return mix(lutColor, marchColor, marchWeight);
+}
+
 void main()
 {
     vec3 baseColor = texture(hdrInput, inUV).rgb;
@@ -104,7 +312,7 @@ void main()
     vec3 betaA = absorptionColor * absorptionStrength;
 
     bool atmActive = wantAtmosphere && (atmRadius > planetRadius) && (atmIntensity > 0.0) &&
-                     any(greaterThan(betaR + betaM + betaA, vec3(0.0)));
+                     (pc.detached_haze.z > 0.0 || any(greaterThan(betaR + betaM + betaA, vec3(0.0))));
 
     float cloudBaseM = max(pc.cloud_layer.x, 0.0);
     float cloudThicknessM = max(pc.cloud_layer.y, 0.0);
@@ -124,17 +332,73 @@ void main()
         return;
     }
 
-    if (!cloudsActive)
+    vec3 camLocal = sphere_point(inCamLocal);
+    vec3 rd = normalize(shape_to_sphere(inWorldRay));
+    vec3 center = pc.planet_center_radius.xyz;
+    vec3 sunDir = normalize(shape_to_sphere(real_sun_dir()));
+    atmIntensity *= twilight_glow_transmission(rd, sunDir);
+    vec3 sunCol = sceneData.sunlightColor.rgb * (sceneData.sunlightColor.a * sunlight_irradiance_scale(center));
+    vec4 posSampleForSky = texture(posTex, inUV);
+    bool skyPixel = posSampleForSky.w <= 0.0;
+    vec3 betaRA_eff = betaR_eff + betaA_eff;
+    float hazeMarchWeight = detached_haze_march_weight(camLocal, rd, center, planetRadius);
+
+    if (atmActive && skyPixel && !cloudsActive && hazeMarchWeight <= 0.0 &&
+        planet_eclipse_mask(center, atmRadius_eff, center, real_sun_dir()) == 0u && sceneData.lightCounts.w == 0u)
     {
-        outColor = vec4(render_atmosphere_monolithic(baseColor), 1.0);
+        outColor = vec4(render_sky_view_lut(baseColor,
+                                            camLocal,
+                                            rd,
+                                            center,
+                                            sunDir,
+                                            sunCol,
+                                            atmIntensity,
+                                            betaRA_eff,
+                                            betaM_eff,
+                                            Hr,
+                                            Hm),
+                        1.0);
         return;
     }
 
-    vec3 camLocal = inCamLocal;
-    vec3 rd = normalize(inWorldRay);
+    if (!cloudsActive)
+    {
+        // atmActive is guaranteed here (the joint-inactive case returned above).
+        float tStartGeo;
+        float tEndGeo;
+        if (!compute_primary_ray_bounds(camLocal, rd, center, planetRadius, atmRadius_eff, tStartGeo, tEndGeo))
+        {
+            outColor = vec4(baseColor, 1.0);
+            return;
+        }
+
+        uint eclipseMask = eclipse_segment_mask(camLocal, rd, tStartGeo, tEndGeo, center);
+        outColor = vec4(render_clear_atmosphere(baseColor,
+                                                       camLocal,
+                                                       rd,
+                                                       center,
+                                                       sunDir,
+                                                       sunCol,
+                                                       atmIntensity,
+                                                       betaR_eff,
+                                                       betaM_eff,
+                                                       betaA_eff,
+                                                       Hr,
+                                                       Hm,
+                                                       mieG,
+                                                       atmRadius_eff,
+                                                       tStartGeo,
+                                                       tEndGeo,
+                                                       skyPixel,
+                                                       hazeMarchWeight,
+                                                       eclipseMask,
+                                                       ring_shadow_segment(camLocal, rd, tStartGeo, tEndGeo)),
+                        1.0);
+        return;
+    }
+
     vec3 rdDx = dFdx(rd);
     vec3 rdDy = dFdy(rd);
-    vec3 center = pc.planet_center_radius.xyz;
 
     float boundRadius = atmActive ? atmRadius_eff : rTop;
     if (boundRadius <= planetRadius)
@@ -145,7 +409,7 @@ void main()
 
     float tStart;
     float tEnd;
-    if (!compute_primary_ray_bounds_fast(camLocal, rd, center, planetRadius, boundRadius, tStart, tEnd))
+    if (!compute_primary_ray_bounds(camLocal, rd, center, planetRadius, boundRadius, tStart, tEnd))
     {
         outColor = vec4(baseColor, 1.0);
         return;
@@ -155,8 +419,6 @@ void main()
     vec4 resolvedSegment = texture(cloudSegmentResolvedTex, inUV);
 
     float jitter = resolve_jitter_sample(inUV);
-    vec3 sunDir = -sceneData.sunlightDirection.xyz;
-    vec3 sunCol = sceneData.sunlightColor.rgb * sceneData.sunlightColor.a;
     float cosTheta = dot(rd, sunDir);
 
     MarchParams mp;
@@ -171,17 +433,23 @@ void main()
     mp.betaM = betaM_eff;
     mp.betaA = betaA_eff;
     mp.sunDir = sunDir;
+    mp.eclipseMask = eclipse_segment_mask(camLocal, rd, tStart, tEnd, center);
+    mp.ringShadow = ring_shadow_segment(camLocal, rd, tStart, tEnd);
     mp.phaseR = phase_rayleigh(cosTheta);
-    mp.phaseM = phase_mie_hg(cosTheta, mieG);
-    mp.phaseC = phase_mie_hg(cosTheta, CLOUD_PHASE_G);
+    mp.phaseM = phase_mie(cosTheta, mieG, pc.terrain_params.z);
+    mp.phaseC = phase_cloud_octaves(cosTheta);
     mp.jitter = jitter;
     mp.atmActive = atmActive;
     mp.cloudsActive = cloudsActive;
     mp.cloudFlipV = cloudFlipV;
     mp.cloudWindHeading = vec2(1.0, 0.0);
     mp.cloudWindSC = vec2(0.0, 1.0);
+    mp.cloudEvolution = cloudsActive ? resolve_cloud_evolution_offsets() : vec4(0.0);
+    mp.cloudExtinction = max(pc.cloud_optics.w, 1.0e-6);
     mp.cloudRTop = rTop;
     mp.cloudOverlayRotSC = pc.jitter_params.zw;
+    mp.cloudSunColor = vec3(0.0);
+    mp.cloudAmbColor = vec3(0.0);
     mp.rayDx = rdDx;
     mp.rayDy = rdDy;
 
@@ -196,24 +464,37 @@ void main()
     vec2 cloudSeg1;
     int cloudSegCount = normalize_resolved_segments(resolvedSegment, tStart, tEnd, cloudSeg0, cloudSeg1);
 
-    vec3 betaRA_eff = betaR_eff + betaA_eff;
     MarchState state = march_state_init();
 
     if (cloudSegCount == 0)
     {
         if (atmActive)
         {
-            integrate_segment(tStart, tEnd, clamp(pc.misc.x, 4, 64), false, mp, state);
+            outColor = vec4(render_clear_atmosphere(baseColor,
+                                                           camLocal,
+                                                           rd,
+                                                           center,
+                                                           sunDir,
+                                                           sunCol,
+                                                           atmIntensity,
+                                                           betaR_eff,
+                                                           betaM_eff,
+                                                           betaA_eff,
+                                                           Hr,
+                                                           Hm,
+                                                           mieG,
+                                                           atmRadius_eff,
+                                                           tStart,
+                                                           tEnd,
+                                                           skyPixel,
+                                                           hazeMarchWeight,
+                                                           mp.eclipseMask,
+                                                           mp.ringShadow),
+                            1.0);
+            return;
         }
 
-        vec3 transmittance = exp(-(betaRA_eff * state.odR + betaM_eff * state.odM));
-        vec3 outRgb = baseColor * transmittance;
-        if (atmActive)
-        {
-            outRgb += state.scatterAtm * (sunCol * atmIntensity * surface_atmosphere_scatter_scale());
-        }
-
-        outColor = vec4(outRgb, 1.0);
+        outColor = vec4(baseColor, 1.0);
         return;
     }
 
@@ -242,21 +523,26 @@ void main()
     }
     distribute_steps(gapStepSegs, gapCount, atmActive ? clamp(pc.misc.x, 4, 64) : 0);
 
+    float cloudDepth = -log(max(resolvedLighting.a, 1e-4)) / mp.cloudExtinction;
+    float firstLength = cloudSeg0.y - cloudSeg0.x;
+    float secondLength = cloudSegCount == 2 ? cloudSeg1.y - cloudSeg1.x : 0.0;
     for (int i = 0; i < gapCount; ++i)
     {
+        // Air behind the cloud deck is seen through the resolved cloud optical depth.
+        // On a limb ray, apportion it between the two crossings by path length.
+        if (i == 1) state.odC = cloudDepth * (firstLength / (firstLength + secondLength));
+        if (i == 2) state.odC = cloudDepth;
         if (gapStepSegs[i].x > 0.0 && gapStepSegs[i].y > 0.0)
         {
             integrate_segment(gapStart[i], gapEnd[i], int(gapStepSegs[i].y), false, mp, state);
         }
     }
 
-    state.odC = max(-log(max(resolvedLighting.a, 1e-4)) / CLOUD_BETA, 0.0);
-
-    vec3 transmittance = exp(-(betaRA_eff * state.odR + betaM_eff * state.odM + vec3(CLOUD_BETA * state.odC)));
+    vec3 transmittance = exp(-(betaRA_eff * state.odR + betaM_eff * state.odM)) * resolvedLighting.a;
     vec3 outRgb = baseColor * transmittance + resolvedLighting.rgb;
     if (atmActive)
     {
-        outRgb += state.scatterAtm * (sunCol * atmIntensity * surface_atmosphere_scatter_scale());
+        outRgb += state.scatterAtm * (sunCol * atmIntensity);
     }
 
     outColor = vec4(outRgb, 1.0);

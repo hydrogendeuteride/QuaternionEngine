@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 
 #include "device.h"
 
@@ -263,6 +264,20 @@ void PlanetSystem::clear_all_terrain_patch_caches()
     }
 }
 
+void PlanetSystem::release_map_tiers(TerrainState &state)
+{
+    TextureCache *textures = _context ? _context->textures : nullptr;
+    for (auto &tiers : state.map_tiers)
+    {
+        for (const uint32_t handle : tiers[0].handles)
+        {
+            if (textures) textures->unpin(handle);
+        }
+        tiers = {};
+    }
+    state.lod_tier = 0;
+}
+
 void PlanetSystem::clear_terrain_materials(TerrainState &state)
 {
     if (_context && _context->textures)
@@ -272,19 +287,16 @@ void PlanetSystem::clear_terrain_materials(TerrainState &state)
         {
             if (mat.materialSet != VK_NULL_HANDLE)
             {
-                textures->unwatchSet(mat.materialSet);
+                textures->unwatch(mat);
             }
         }
     }
 
+    release_map_tiers(state);
+
     // Keep descriptor sets allocated so they can be reused if terrain is re-enabled,
     // but force a rebinding on next use.
-    state.bound_albedo_dir.clear();
-    state.bound_height_texture_dir.clear();
-    state.bound_emission_dir.clear();
-    state.bound_specular_dir.clear();
-    state.bound_detail_normal_dir.clear();
-    state.bound_cavity_dir.clear();
+    state.bound_maps = {};
 }
 
 void PlanetSystem::ensure_terrain_patch_index_buffer(TerrainState &state, const uint32_t resolution)
@@ -378,16 +390,14 @@ void PlanetSystem::ensure_earth_patch_material_layout()
 
 void PlanetSystem::ensure_terrain_material_constants_buffer(TerrainState &state,
                                                             const PlanetBody &body,
-                                                            const glm::vec3 &planet_center_local)
+                                                            bool detail_normals_ready)
 {
     const bool specular_enabled = !body.terrain_specular_dir.empty() && (body.specular_strength > 0.0f);
     const float specular_strength = specular_enabled ? std::clamp(body.specular_strength, 0.0f, 1.0f) : 0.0f;
     const float specular_roughness = std::clamp(body.specular_roughness, 0.04f, 1.0f);
-    const float height_offset_m = static_cast<float>(std::max(0.0, body.terrain_height_offset_m));
-    const bool has_detail_normal =
-            !body.terrain_detail_normal_dir.empty() && (body.terrain_detail_normal_strength != 0.0f);
+    const float height_offset_m = static_cast<float>(body.terrain_height_offset_m);
     const float detail_normal_strength =
-            has_detail_normal ? std::clamp(body.terrain_detail_normal_strength, 0.0f, 1.0f) : 0.0f;
+            detail_normals_ready ? std::clamp(body.terrain_detail_normal_strength, 0.0f, 1.0f) : 0.0f;
     const bool has_cavity = !body.terrain_cavity_dir.empty() && (body.terrain_cavity_strength > 0.0f);
     const float cavity_strength = has_cavity ? std::max(body.terrain_cavity_strength, 0.0f) : 0.0f;
     const bool terminator_enabled =
@@ -407,12 +417,23 @@ void PlanetSystem::ensure_terrain_material_constants_buffer(TerrainState &state,
         constants.extra[2].z = specular_enabled ? 1.0f : 0.0f;
         constants.extra[2].w = specular_strength;
         constants.extra[3] = glm::vec4(1.0f, 0.0f, 0.0f, specular_roughness);
-        constants.extra[4] = glm::vec4(planet_center_local, static_cast<float>(body.radius_m));
+        constants.extra[4].w = static_cast<float>(body.radius_m);
         constants.extra[5] = glm::vec4(static_cast<float>(face_index),
                                        detail_normal_strength,
                                        cavity_strength,
                                        terminator_enabled ? 1.0f : 0.0f);
-        constants.extra[6] = glm::vec4(static_cast<float>(body.terrain_height_max_m), height_offset_m, 0.0f, 0.0f);
+        constants.extra[6] = glm::vec4(static_cast<float>(body.terrain_height_max_m), height_offset_m,
+                                       body.rock_detail ? 1.0f : 0.0f, 0.0f);
+        constants.extra[7].x = std::max(1.0f, body.relief_scale_m);
+        constants.extra[7].y = std::clamp(body.relief_strength, 0.0f, 1.0f);
+        constants.extra[7].z = std::clamp(body.plain_roughness_strength, 0.0f, 1.0f);
+        if (const PlanetHexagon &hex = body.shape.hexagon; hex.enabled())
+        {
+            const float colatitude = glm::radians(90.0f - std::abs(hex.latitude_deg));
+            constants.extra[8] = glm::vec4(hex.latitude_deg < 0.0f ? -colatitude : colatitude,
+                                           glm::radians(hex.phase_deg), glm::radians(hex.width_deg),
+                                           std::clamp(hex.strength, 0.0f, 1.0f));
+        }
         return constants;
     };
 
@@ -440,7 +461,8 @@ void PlanetSystem::ensure_terrain_material_constants_buffer(TerrainState &state,
         state.material_constants_stride = 0;
     }
 
-    if (state.material_constants_buffer.buffer == VK_NULL_HANDLE)
+    const bool has_constants = state.material_constants_buffer.buffer != VK_NULL_HANDLE;
+    if (!has_constants)
     {
         state.material_constants_buffer =
                 rm->create_buffer(required_size,
@@ -459,6 +481,16 @@ void PlanetSystem::ensure_terrain_material_constants_buffer(TerrainState &state,
     auto *mapped = static_cast<std::byte *>(allocInfo.pMappedData);
     if (mapped)
     {
+        if (has_constants)
+        {
+            // Face index is the only per-face field. Rebasing does not change the constants.
+            const auto first_face = build_constants(0u);
+            if (std::memcmp(mapped, &first_face, sizeof(first_face)) == 0)
+            {
+                return;
+            }
+            device->wait_for_submitted_frame();
+        }
         for (uint32_t face_index = 0; face_index < k_terrain_face_count; ++face_index)
         {
             const GLTFMetallic_Roughness::MaterialConstants constants = build_constants(face_index);
@@ -478,7 +510,7 @@ void PlanetSystem::ensure_terrain_material_constants_buffer(TerrainState &state,
 
 void PlanetSystem::ensure_terrain_face_materials(TerrainState &state,
                                                  const PlanetBody &body,
-                                                 const glm::vec3 &planet_center_local)
+                                                 double diameter_px)
 {
     if (!_context || !body.material)
     {
@@ -495,10 +527,8 @@ void PlanetSystem::ensure_terrain_face_materials(TerrainState &state,
     }
 
     ensure_earth_patch_material_layout();
-    ensure_terrain_material_constants_buffer(state, body, planet_center_local);
 
-    if (_earth_patch_material_layout == VK_NULL_HANDLE ||
-        state.material_constants_buffer.buffer == VK_NULL_HANDLE)
+    if (_earth_patch_material_layout == VK_NULL_HANDLE)
     {
         return;
     }
@@ -539,187 +569,153 @@ void PlanetSystem::ensure_terrain_face_materials(TerrainState &state,
     if (flatNormal == VK_NULL_HANDLE) flatNormal = white;
     if (black == VK_NULL_HANDLE) black = white;
 
-    const std::string desired_albedo_dir = body.terrain_albedo_dir;
-    const bool albedo_dir_changed = desired_albedo_dir != state.bound_albedo_dir;
-    if (albedo_dir_changed)
-    {
-        state.bound_albedo_dir = desired_albedo_dir;
-    }
+    const VkImageView albedo_fallback = body.distance_lod || body.terrain_albedo_dir.empty() ? white : checker;
 
-    const std::string desired_height_dir = body.terrain_height_dir;
-    const bool height_dir_changed = desired_height_dir != state.bound_height_texture_dir;
-    if (height_dir_changed)
+    struct MapDesc
     {
-        state.bound_height_texture_dir = desired_height_dir;
-    }
+        const std::string *dir;
+        bool srgb;
+        TextureCache::TextureKey::ChannelsHint channels;
+        VkSampler sampler;
+        VkImageView fallback;
+    };
+    using Hint = TextureCache::TextureKey::ChannelsHint;
+    constexpr size_t detail_normal_map = 2;
+    const std::array<MapDesc, TerrainState::k_map_count> maps{{
+        {&body.terrain_albedo_dir, true, Hint::Auto, tileSampler, albedo_fallback},
+        {&body.terrain_height_dir, false, Hint::R, tileSampler, white},
+        {&body.terrain_detail_normal_dir, false, Hint::Auto, tileSampler, flatNormal},
+        {&body.terrain_cavity_dir, false, Hint::R, tileSampler, white},
+        {&body.terrain_emission_dir, true, Hint::Auto, tileSampler, black},
+        {&body.terrain_specular_dir, false, Hint::R, specularSampler, black},
+    }};
 
-    const std::string desired_detail_normal_dir = body.terrain_detail_normal_dir;
-    const bool detail_normal_dir_changed = desired_detail_normal_dir != state.bound_detail_normal_dir;
-    if (detail_normal_dir_changed)
-    {
-        state.bound_detail_normal_dir = desired_detail_normal_dir;
-    }
-
-    const std::string desired_cavity_dir = body.terrain_cavity_dir;
-    const bool cavity_dir_changed = desired_cavity_dir != state.bound_cavity_dir;
-    if (cavity_dir_changed)
-    {
-        state.bound_cavity_dir = desired_cavity_dir;
-    }
-
-    const std::string desired_emission_dir = body.terrain_emission_dir;
-    const bool emission_dir_changed = desired_emission_dir != state.bound_emission_dir;
-    if (emission_dir_changed)
-    {
-        state.bound_emission_dir = desired_emission_dir;
-    }
-
-    const std::string desired_specular_dir = body.terrain_specular_dir;
-    const bool specular_dir_changed = desired_specular_dir != state.bound_specular_dir;
-    if (specular_dir_changed)
-    {
-        state.bound_specular_dir = desired_specular_dir;
-    }
-
-    auto watch_albedo = [&](size_t face_index, VkDescriptorSet set) {
-        if (!textures || desired_albedo_dir.empty())
+    // Cached faces of `map` at `tier`; re-requested when the source or cap changes.
+    const uint32_t global_cap = textures ? textures->maxUploadDimension() : 0u;
+    const auto tier_faces = [&](size_t map, uint32_t tier) -> const TerrainState::MapTier & {
+        std::string dir = *maps[map].dir;
+        uint32_t max_dim = body.distance_lod ? lod_tier_dim(tier, global_cap) : 0u;
+        const std::string &preview_dir = body.terrain_albedo_preview_dir;
+        if (map == 0 && body.distance_lod && !preview_dir.empty() && (tier == 0 || dir.empty()))
         {
-            return;
+            dir = preview_dir;
+            max_dim = 0;
         }
 
-        const planet::CubeFace face = static_cast<planet::CubeFace>(face_index);
-        const std::string abs_path = resolve_optional_face_texture_path(*assets, desired_albedo_dir, face);
-        if (abs_path.empty())
+        TerrainState::MapTier &slot = state.map_tiers[map][tier];
+        if (slot.dir == dir && slot.max_dim == max_dim)
         {
-            return;
+            return slot;
         }
-
-        TextureCache::TextureKey tk{};
-        tk.kind = TextureCache::TextureKey::SourceKind::FilePath;
-        tk.path = abs_path;
-        tk.srgb = true;
-        tk.mipmapped = true;
-
-        TextureCache::TextureHandle h = textures->request(tk, tileSampler);
-        textures->watchBinding(h, set, 1u, tileSampler, checker);
+        for (uint32_t &handle : slot.handles)
+        {
+            if (textures && tier == 0) textures->unpin(handle);
+            handle = TextureCache::InvalidHandle;
+        }
+        slot.dir = dir;
+        slot.max_dim = max_dim;
+        for (size_t face = 0; face < slot.handles.size() && textures && !dir.empty(); ++face)
+        {
+            TextureCache::TextureKey key{};
+            key.path = resolve_optional_face_texture_path(*assets, dir, static_cast<planet::CubeFace>(face));
+            key.srgb = maps[map].srgb;
+            key.channels = maps[map].channels;
+            key.maxDimension = max_dim;
+            if (!key.path.empty())
+            {
+                slot.handles[face] = textures->request(key, maps[map].sampler);
+            }
+        }
+        return slot;
     };
 
-    auto watch_height = [&](size_t face_index, VkDescriptorSet set) {
-        if (!textures || desired_height_dir.empty())
+    uint32_t tier = k_lod_tier_count - 1u;
+    if (body.distance_lod && textures)
+    {
+        // Marks a tier used (pinning previews) and reports whether all its faces are resident.
+        const auto touch = [&](uint32_t t) {
+            bool resident = true;
+            for (size_t map = 0; map < maps.size(); ++map)
+            {
+                for (const uint32_t handle : tier_faces(map, t).handles)
+                {
+                    if (handle == TextureCache::InvalidHandle) continue;
+                    if (t == 0) textures->pin(handle); // pins are a flag; the loading screen may release them
+                    textures->markUsed(handle, _context->frameIndex);
+                    resident &= textures->state(handle) == TextureCache::EntryState::Resident;
+                }
+            }
+            return resident;
+        };
+
+        // A face spans ~0.7 of the disk, so a tier's texels magnify past ~1.5x its size.
+        const auto limit = [&](uint32_t t) {
+            if (t + 1u >= k_lod_tier_count) return std::numeric_limits<double>::infinity();
+            double dim = k_lod_tier_dims[t];
+            if (t == 0) dim = std::max(dim, double(textures->extent(tier_faces(0, 0).handles[0]).width));
+            return 1.5 * dim;
+        };
+
+        uint32_t target = state.lod_tier;
+        while (target + 1u < k_lod_tier_count && diameter_px > limit(target)) ++target;
+        while (target > 0 && diameter_px < 0.75 * limit(target - 1u)) --target;
+
+        state.target_tier = target;
+        touch(0);
+        const bool bound_resident = touch(state.lod_tier);
+        if (target != state.lod_tier && touch(target))
         {
-            return;
+            state.lod_tier = target; // swap only once the new tier is resident
         }
-
-        const planet::CubeFace face = static_cast<planet::CubeFace>(face_index);
-        const std::string abs_path = resolve_optional_face_texture_path(*assets, desired_height_dir, face);
-        if (abs_path.empty())
+        else if (!bound_resident)
         {
-            return;
+            state.lod_tier = 0; // bound tier was evicted; previews stay pinned
         }
-
-        TextureCache::TextureKey tk{};
-        tk.kind = TextureCache::TextureKey::SourceKind::FilePath;
-        tk.path = abs_path;
-        tk.srgb = false;
-        tk.mipmapped = true;
-        tk.channels = TextureCache::TextureKey::ChannelsHint::R;
-
-        TextureCache::TextureHandle h = textures->request(tk, tileSampler);
-        textures->watchBinding(h, set, 2u, tileSampler, white);
-    };
-
-    auto watch_detail_normal = [&](size_t face_index, VkDescriptorSet set) {
-        if (!textures || desired_detail_normal_dir.empty())
+        if (state.lod_tier + 1u < k_lod_tier_count && diameter_px > 0.5 * limit(state.lod_tier))
         {
-            return;
+            touch(state.lod_tier + 1u); // prefetch
         }
+        tier = state.lod_tier;
+    }
+    else
+    {
+        state.target_tier = tier;
+        state.lod_tier = tier;
+    }
 
-        const planet::CubeFace face = static_cast<planet::CubeFace>(face_index);
-        const std::string abs_path = resolve_optional_face_texture_path(*assets, desired_detail_normal_dir, face);
-        if (abs_path.empty())
+    // Terrain normals are body-space, so a flat tangent-space fallback is not
+    // neutral. Keep heightmap lighting on every face until the whole set is ready.
+    const bool detail_normals_ready = textures && body.terrain_detail_normal_strength > 0.0f &&
+            std::ranges::all_of(tier_faces(detail_normal_map, tier).handles, [&](uint32_t handle) {
+                return handle != TextureCache::InvalidHandle &&
+                       textures->state(handle) == TextureCache::EntryState::Resident;
+            });
+    ensure_terrain_material_constants_buffer(state, body, detail_normals_ready);
+    if (state.material_constants_buffer.buffer == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    std::array<bool, TerrainState::k_map_count> changed{};
+    bool any_changed = false;
+    for (size_t map = 0; map < maps.size(); ++map)
+    {
+        const TerrainState::MapTier &slot = tier_faces(map, tier);
+        std::string id = slot.dir.empty() ? std::string{} : fmt::format("{}@{}", slot.dir, slot.max_dim);
+        changed[map] = id != state.bound_maps[map];
+        any_changed |= changed[map];
+        if (changed[map]) state.bound_maps[map] = std::move(id);
+    }
+
+    const auto watch_maps = [&](size_t face, MaterialInstance &mat) {
+        for (size_t map = 0; map < maps.size() && textures; ++map)
         {
-            return;
+            const uint32_t handle = tier_faces(map, tier).handles[face];
+            if (handle != TextureCache::InvalidHandle)
+            {
+                textures->watchBinding(handle, mat, uint32_t(map) + 1u, maps[map].sampler, maps[map].fallback);
+            }
         }
-
-        TextureCache::TextureKey tk{};
-        tk.kind = TextureCache::TextureKey::SourceKind::FilePath;
-        tk.path = abs_path;
-        tk.srgb = false;
-        tk.mipmapped = true;
-
-        TextureCache::TextureHandle h = textures->request(tk, tileSampler);
-        textures->watchBinding(h, set, 3u, tileSampler, flatNormal);
-    };
-
-    auto watch_cavity = [&](size_t face_index, VkDescriptorSet set) {
-        if (!textures || desired_cavity_dir.empty())
-        {
-            return;
-        }
-
-        const planet::CubeFace face = static_cast<planet::CubeFace>(face_index);
-        const std::string abs_path = resolve_optional_face_texture_path(*assets, desired_cavity_dir, face);
-        if (abs_path.empty())
-        {
-            return;
-        }
-
-        TextureCache::TextureKey tk{};
-        tk.kind = TextureCache::TextureKey::SourceKind::FilePath;
-        tk.path = abs_path;
-        tk.srgb = false;
-        tk.mipmapped = true;
-        tk.channels = TextureCache::TextureKey::ChannelsHint::R;
-
-        TextureCache::TextureHandle h = textures->request(tk, tileSampler);
-        textures->watchBinding(h, set, 4u, tileSampler, white);
-    };
-
-    auto watch_emission = [&](size_t face_index, VkDescriptorSet set) {
-        if (!textures || desired_emission_dir.empty())
-        {
-            return;
-        }
-
-        const planet::CubeFace face = static_cast<planet::CubeFace>(face_index);
-        const std::string abs_path = resolve_optional_face_texture_path(*assets, desired_emission_dir, face);
-        if (abs_path.empty())
-        {
-            return;
-        }
-
-        TextureCache::TextureKey tk{};
-        tk.kind = TextureCache::TextureKey::SourceKind::FilePath;
-        tk.path = abs_path;
-        tk.srgb = true;
-        tk.mipmapped = true;
-
-        TextureCache::TextureHandle h = textures->request(tk, tileSampler);
-        textures->watchBinding(h, set, 5u, tileSampler, black);
-    };
-
-    auto watch_specular = [&](size_t face_index, VkDescriptorSet set) {
-        if (!textures || desired_specular_dir.empty())
-        {
-            return;
-        }
-
-        const planet::CubeFace face = static_cast<planet::CubeFace>(face_index);
-        const std::string abs_path = resolve_optional_face_texture_path(*assets, desired_specular_dir, face);
-        if (abs_path.empty())
-        {
-            return;
-        }
-
-        TextureCache::TextureKey tk{};
-        tk.kind = TextureCache::TextureKey::SourceKind::FilePath;
-        tk.path = abs_path;
-        tk.srgb = false;
-        tk.mipmapped = true;
-        tk.channels = TextureCache::TextureKey::ChannelsHint::R;
-
-        TextureCache::TextureHandle h = textures->request(tk, specularSampler);
-        textures->watchBinding(h, set, 6u, specularSampler, black);
     };
 
     for (size_t face_index = 0; face_index < state.face_materials.size(); ++face_index)
@@ -732,6 +728,8 @@ void PlanetSystem::ensure_terrain_face_materials(TerrainState &state,
         if (mat.materialSet == VK_NULL_HANDLE)
         {
             mat.materialSet = _earth_patch_material_allocator.allocate(device->device(), _earth_patch_material_layout);
+            mat.spareSet = _earth_patch_material_allocator.allocate(device->device(), _earth_patch_material_layout);
+            mat.bindingCount = 7;
 
             DescriptorWriter writer;
             writer.write_buffer(0,
@@ -739,110 +737,45 @@ void PlanetSystem::ensure_terrain_face_materials(TerrainState &state,
                                 sizeof(GLTFMetallic_Roughness::MaterialConstants),
                                 state.material_constants_stride * face_index,
                                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-            writer.write_image(1,
-                               checker,
-                               tileSampler,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            writer.write_image(2,
-                               white,
-                               tileSampler,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            writer.write_image(3,
-                               flatNormal,
-                               tileSampler,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            writer.write_image(4,
-                               white,
-                               tileSampler,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            writer.write_image(5,
-                               black,
-                               tileSampler,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            writer.write_image(6,
-                               black,
-                               specularSampler,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            for (size_t map = 0; map < maps.size(); ++map)
+            {
+                writer.write_image(int(map) + 1,
+                                   maps[map].fallback,
+                                   maps[map].sampler,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            }
             writer.update_set(device->device(), mat.materialSet);
 
-            watch_albedo(face_index, mat.materialSet);
-            watch_height(face_index, mat.materialSet);
-            watch_detail_normal(face_index, mat.materialSet);
-            watch_cavity(face_index, mat.materialSet);
-            watch_emission(face_index, mat.materialSet);
-            watch_specular(face_index, mat.materialSet);
+            watch_maps(face_index, mat);
         }
-        else if ((albedo_dir_changed || height_dir_changed || detail_normal_dir_changed ||
-                  cavity_dir_changed || emission_dir_changed || specular_dir_changed) &&
-                 textures &&
-                 tileSampler != VK_NULL_HANDLE)
+        else if (any_changed && textures && tileSampler != VK_NULL_HANDLE)
         {
-            textures->unwatchSet(mat.materialSet);
+            textures->unwatch(mat);
 
-            DescriptorWriter writer;
-            if (albedo_dir_changed)
+            // Reset changed bindings through the cache; the set may be in flight.
+            for (size_t map = 0; map < maps.size(); ++map)
             {
-                writer.write_image(1,
-                                   checker,
-                                   tileSampler,
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                if (changed[map])
+                {
+                    textures->watchBindingReplace(TextureCache::InvalidHandle, mat, uint32_t(map) + 1u,
+                                                  maps[map].sampler, maps[map].fallback);
+                }
             }
-            if (height_dir_changed)
-            {
-                writer.write_image(2,
-                                   white,
-                                   tileSampler,
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            }
-            if (detail_normal_dir_changed)
-            {
-                writer.write_image(3,
-                                   flatNormal,
-                                   tileSampler,
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            }
-            if (cavity_dir_changed)
-            {
-                writer.write_image(4,
-                                   white,
-                                   tileSampler,
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            }
-            if (emission_dir_changed)
-            {
-                writer.write_image(5,
-                                   black,
-                                   tileSampler,
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            }
-            if (specular_dir_changed)
-            {
-                writer.write_image(6,
-                                   black,
-                                   specularSampler,
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            }
-            writer.update_set(device->device(), mat.materialSet);
-
-            watch_albedo(face_index, mat.materialSet);
-            watch_height(face_index, mat.materialSet);
-            watch_detail_normal(face_index, mat.materialSet);
-            watch_cavity(face_index, mat.materialSet);
-            watch_emission(face_index, mat.materialSet);
-            watch_specular(face_index, mat.materialSet);
+            watch_maps(face_index, mat);
         }
+    }
+}
+
+void PlanetSystem::prepare_terrain_height(const PlanetBody &body)
+{
+    if (body.terrain_height_dir.empty())
+    {
+        return;
+    }
+    if (TerrainState *state = get_or_create_terrain_state(body.name))
+    {
+        ensure_terrain_height_maps(*state, body);
     }
 }
 
@@ -911,22 +844,31 @@ void PlanetSystem::ensure_terrain_height_maps(TerrainState &state, const PlanetB
 
     if (!ok)
     {
-        for (size_t face_index = 0; face_index < loaded_faces.size(); ++face_index)
+        const std::filesystem::path face_path = assets->assetPath(desired_dir + "/px.ktx2");
+        const std::string path = face_path.parent_path().string();
+        if (body.stream_height)
         {
-            const planet::CubeFace face = static_cast<planet::CubeFace>(face_index);
-            const std::string rel = fmt::format("{}/{}.ktx2", desired_dir, planet::cube_face_name(face));
-            const std::string abs = assets->assetPath(rel);
-
-            planet::HeightFace face_data{};
-            if (!planet::load_heightmap_bc4(abs, face_data))
+            if (!state.height_job.valid())
             {
-                Logger::error("[PlanetSystem] Failed to load height face '{}'", abs);
-                ok = false;
-                break;
+                if (state.requested_height_dir == desired_dir) return;
+                state.requested_height_dir = desired_dir;
+                state.height_job = std::async(std::launch::async, [path]() {
+                    planet::HeightFaceSet faces{};
+                    if (!planet::load_heightmap_cube_faces_bc4(path, faces)) faces = {};
+                    return faces;
+                });
+                return;
             }
-
-            ok = true;
-            loaded_faces[face_index] = std::move(face_data);
+            if (state.height_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            loaded_faces = state.height_job.get();
+            if (state.requested_height_dir != desired_dir) return;
+            ok = loaded_faces.front().width > 0;
+        }
+        else
+            ok = planet::load_heightmap_cube_faces_bc4(path, loaded_faces);
+        if (!ok)
+        {
+            Logger::error("[PlanetSystem] Failed to load height maps from '{}'", path);
         }
     }
 
@@ -1113,10 +1055,11 @@ bool PlanetSystem::build_terrain_patch_cpu(const TerrainBuildRequest &request, T
         return false;
     }
 
-    const glm::vec4 vertex_color =
+    glm::vec4 vertex_color =
             request.snapshot.debug_tint_by_lod
                     ? planet_helpers::debug_color_for_level(request.key.level)
                     : glm::vec4(1.0f);
+    vertex_color.a = 0.0f; // Terrain uses alpha to blend the normals of detailed height tiles.
 
     thread_local std::vector<Vertex> scratch_vertices;
     const uint32_t safe_res = std::max(2u, request.snapshot.patch_resolution);
@@ -1140,7 +1083,7 @@ bool PlanetSystem::build_terrain_patch_cpu(const TerrainBuildRequest &request, T
     }
 
     const auto *height_faces = request.snapshot.height_faces.get();
-    if (request.snapshot.height_max_m > 0.0 && height_faces)
+    if (height_faces && (request.snapshot.height_max_m > 0.0 || request.snapshot.height_offset_m != 0.0))
     {
         const uint32_t face_index = static_cast<uint32_t>(request.key.face);
         if (face_index < height_faces->size())
@@ -1155,7 +1098,9 @@ bool PlanetSystem::build_terrain_patch_cpu(const TerrainBuildRequest &request, T
                 constexpr float kFaceEdgeEpsilon = 1e-6f;
                 for (Vertex &vertex: scratch_vertices)
                 {
-                    float h01 = 0.0f;
+                    const planet::HeightFace *source = &height_face;
+                    double u = vertex.uv_x;
+                    double v = vertex.uv_y;
                     const bool on_cube_face_edge =
                             (vertex.uv_x <= kFaceEdgeEpsilon) ||
                             (vertex.uv_x >= 1.0f - kFaceEdgeEpsilon) ||
@@ -1167,64 +1112,29 @@ bool PlanetSystem::build_terrain_patch_cpu(const TerrainBuildRequest &request, T
                         planet::CubeFace sample_face = request.key.face;
                         double sample_u = static_cast<double>(vertex.uv_x);
                         double sample_v = static_cast<double>(vertex.uv_y);
-                        const glm::vec3 normal = glm::normalize(vertex.normal);
-                        const glm::dvec3 dir(static_cast<double>(normal.x),
-                                             static_cast<double>(normal.y),
-                                             static_cast<double>(normal.z));
+                        const glm::dvec3 dir(glm::normalize(vertex.normal));
                         if (planet::cubesphere_direction_to_face_uv(dir, sample_face, sample_u, sample_v))
                         {
-                            const uint32_t sample_face_index = static_cast<uint32_t>(sample_face);
-                            if (sample_face_index < height_faces->size())
+                            const auto &neighbor = (*height_faces)[static_cast<size_t>(sample_face)];
+                            if (neighbor.width > 0 && neighbor.height > 0 && !neighbor.texels.empty())
                             {
-                                const planet::HeightFace &sample_height_face = (*height_faces)[sample_face_index];
-                                if (sample_height_face.width > 0 &&
-                                    sample_height_face.height > 0 &&
-                                    !sample_height_face.texels.empty())
-                                {
-                                    h01 = planet::sample_height(sample_height_face,
-                                                                static_cast<float>(sample_u),
-                                                                static_cast<float>(sample_v),
-                                                                height_mip_level);
-                                }
-                                else
-                                {
-                                    h01 = planet::sample_height(
-                                        height_face, vertex.uv_x, vertex.uv_y, height_mip_level);
-                                }
-                            }
-                            else
-                            {
-                                h01 = planet::sample_height(
-                                    height_face, vertex.uv_x, vertex.uv_y, height_mip_level);
+                                source = &neighbor;
+                                u = sample_u;
+                                v = sample_v;
                             }
                         }
-                        else
-                        {
-                            h01 = planet::sample_height(
-                                height_face, vertex.uv_x, vertex.uv_y, height_mip_level);
-                        }
-                    }
-                    else
-                    {
-                        h01 = planet::sample_height(
-                            height_face, vertex.uv_x, vertex.uv_y, height_mip_level);
                     }
 
-                    vertex.position += vertex.normal * (offset + h01 * scale);
+                    // Both faces share border vertices even while their render LODs differ.
+                    const uint32_t mip_level = on_cube_face_edge ? 0u : height_mip_level;
+                    const auto sample = planet::sample_surface_height(*source, static_cast<float>(u), static_cast<float>(v),
+                                                                     mip_level, request.key.level, safe_res);
+                    vertex.position += vertex.normal * (offset + sample.height * scale);
+                    vertex.color.a = sample.detail_weight;
                 }
 
                 planet_helpers::stitch_patch_edges_to_parent_grid(
                     scratch_vertices, safe_res, request.edge_stitch_mask);
-                planet_helpers::recompute_patch_normals(scratch_vertices, safe_res);
-                planet_helpers::refine_patch_edge_normals_from_height(scratch_vertices,
-                                                                      safe_res,
-                                                                      patch_center_dir,
-                                                                      request.snapshot.radius_m,
-                                                                      request.key.level,
-                                                                      height_mip_level,
-                                                                      request.edge_stitch_mask,
-                                                                      request.snapshot.height_max_m,
-                                                                      *height_faces);
             }
         }
     }

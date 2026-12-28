@@ -6,13 +6,13 @@
 
 namespace Physics
 {
-    bool PhysicsContext::set_origin_world(const WorldVec3 &new_origin)
+    bool PhysicsContext::set_origin(const StellarPosition &new_origin)
     {
-        if (is_zero(new_origin - _origin_world))
+        if (is_zero(new_origin.relative_to(_origin)))
         {
             return false;
         }
-        _origin_world = new_origin;
+        _origin = new_origin;
         ++_origin_revision;
         return true;
     }
@@ -57,14 +57,25 @@ namespace Physics
             return false;
         }
 
-        const WorldVec3 origin_before = _origin_world;
-        const WorldVec3 anchor_world = origin_before + WorldVec3(p_local);
-        const WorldVec3 new_origin = (snap_m > 0.0) ? snap_world(anchor_world, snap_m) : anchor_world;
-
-        const glm::dvec3 delta_local = origin_before - new_origin;
-        physics.shift_origin(delta_local);
-
-        (void) set_origin_world(new_origin);
+        StellarPosition next = _origin.translated(p_local);
+        if (snap_m > 0.0)
+        {
+            // Snap to the world grid, retaining the part below one absolute double ULP.
+            const auto high = next.rounded();
+            const auto low = next.relative_to(high);
+            glm::dvec3 correction{};
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const double phase = std::remainder(high[axis], snap_m) + std::remainder(low[axis], snap_m);
+                const double offset = std::remainder(phase, snap_m);
+                correction[axis] = std::abs(offset) == snap_m * 0.5
+                        ? std::copysign(std::abs(offset), high[axis]) : -offset;
+            }
+            next = next.translated(correction);
+        }
+        const auto shift = _origin.relative_to(next);
+        if (!set_origin(next)) return false;
+        physics.shift_origin(shift);
         return true;
     }
 

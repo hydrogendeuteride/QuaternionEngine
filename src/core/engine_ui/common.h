@@ -18,7 +18,6 @@
 #include "render/passes/auto_exposure.h"
 #include "render/passes/fxaa.h"
 #include "render/passes/background.h"
-#include "render/passes/particles.h"
 #include <glm/gtx/euler_angles.hpp>
 #include <glm/gtx/quaternion.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -37,5 +36,6 @@
 #include <string>
 #include <vector>
 
+#if VKR_MESH
 #include "mesh_bvh.h"
-#include "scene/planet/planet_system.h"
+#endif

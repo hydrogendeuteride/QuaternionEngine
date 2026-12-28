@@ -6,6 +6,29 @@
 #include "device.h"
 #include "core/util/initializers.h"
 #include "resource.h"
+#include <stdexcept>
+#include <string_view>
+
+namespace
+{
+    bool kde_wayland()
+    {
+#if defined(__linux__)
+        const char *driver = SDL_GetCurrentVideoDriver();
+        const char *desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
+        if (!driver || std::string_view(driver) != "wayland" || !desktop) return false;
+        std::string_view names(desktop);
+        while (!names.empty())
+        {
+            const auto end = names.find(':');
+            if (names.substr(0, end) == "KDE") return true;
+            if (end == names.npos) break;
+            names.remove_prefix(end + 1);
+        }
+#endif
+        return false;
+    }
+}
 
 // Swapchain + per-frame targets (HDR draw, depth, GBuffer) management.
 //
@@ -63,7 +86,7 @@ void SwapchainManager::resize_render_targets(VkExtent2D renderExtent)
     if (_renderExtent.width == renderExtent.width &&
         _renderExtent.height == renderExtent.height &&
         _drawImage.image != VK_NULL_HANDLE &&
-        _depthImage.image != VK_NULL_HANDLE)
+        (!_meshTargets || _depthImage.image != VK_NULL_HANDLE))
     {
         return;
     }
@@ -115,32 +138,36 @@ void SwapchainManager::resize_render_targets(VkExtent2D renderExtent)
                                                                      VK_IMAGE_ASPECT_COLOR_BIT);
     VK_CHECK(vkCreateImageView(_deviceManager->device(), &rview_info, nullptr, &_drawImage.imageView));
 
-    // Depth
-    _depthImage = {};
-    _depthImage.imageFormat = VK_FORMAT_D32_SFLOAT;
-    _depthImage.imageExtent = drawImageExtent;
-    VkImageUsageFlags depthImageUsages{};
-    depthImageUsages |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    VkImageCreateInfo dimg_info = vkinit::image_create_info(_depthImage.imageFormat, depthImageUsages, drawImageExtent);
-    vmaCreateImage(_deviceManager->allocator(), &dimg_info, &rimg_allocinfo, &_depthImage.image,
-                   &_depthImage.allocation, nullptr);
-    VkImageViewCreateInfo dview_info = vkinit::imageview_create_info(_depthImage.imageFormat, _depthImage.image,
-                                                                     VK_IMAGE_ASPECT_DEPTH_BIT);
-    VK_CHECK(vkCreateImageView(_deviceManager->device(), &dview_info, nullptr, &_depthImage.imageView));
+    if (_meshTargets)
+    {
+        // Depth
+        _depthImage = {};
+        _depthImage.imageFormat = VK_FORMAT_D32_SFLOAT;
+        _depthImage.imageExtent = drawImageExtent;
+        VkImageUsageFlags depthImageUsages{};
+        depthImageUsages |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        depthImageUsages |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        VkImageCreateInfo dimg_info = vkinit::image_create_info(_depthImage.imageFormat, depthImageUsages, drawImageExtent);
+        vmaCreateImage(_deviceManager->allocator(), &dimg_info, &rimg_allocinfo, &_depthImage.image,
+                       &_depthImage.allocation, nullptr);
+        VkImageViewCreateInfo dview_info = vkinit::imageview_create_info(_depthImage.imageFormat, _depthImage.image,
+                                                                         VK_IMAGE_ASPECT_DEPTH_BIT);
+        VK_CHECK(vkCreateImageView(_deviceManager->device(), &dview_info, nullptr, &_depthImage.imageView));
 
-    // GBuffer (SRGB not used to keep linear lighting)
-    _gBufferPosition = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R32G32B32A32_SFLOAT,
-                                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    _gBufferNormal = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    _gBufferAlbedo = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R8G8B8A8_UNORM,
-                                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    _gBufferExtra = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    _idBuffer = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R32_UINT,
-                                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                               VK_IMAGE_USAGE_SAMPLED_BIT);
+        // GBuffer (SRGB not used to keep linear lighting)
+        _gBufferPosition = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R32G32B32A32_SFLOAT,
+                                                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        _gBufferNormal = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        _gBufferAlbedo = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R8G8B8A8_UNORM,
+                                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        _gBufferExtra = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        _idBuffer = _resourceManager->create_image(drawImageExtent, VK_FORMAT_R32_UINT,
+                                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                                   VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
 
     _deletionQueue.push_function([this]() {
         if (_drawImage.imageView) vkDestroyImageView(_deviceManager->device(), _drawImage.imageView, nullptr);
@@ -171,30 +198,101 @@ void SwapchainManager::create_swapchain(uint32_t width, uint32_t height)
         _deviceManager->physicalDevice(), _deviceManager->device(), _deviceManager->surface()
     };
 
-    _swapchainImageFormat = VK_FORMAT_B8G8R8A8_UNORM;
-
-    vkb::Swapchain vkbSwapchain = swapchainBuilder
-            //.use_default_format_selection()
-            .set_desired_format(VkSurfaceFormatKHR{
-                .format = _swapchainImageFormat, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
-            })
-            //use vsync present mode
+    const auto build = [&](Output requested) {
+        auto builder = swapchainBuilder;
+        if (requested == Output::ScRGB)
+            builder.add_fallback_format({hdr_format, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT});
+        if (requested == Output::HDR10)
+        {
+            builder.add_fallback_format({VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT});
+            builder.add_fallback_format({VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT});
+        }
+        if (requested == Output::DisplayP3)
+        {
+            builder.add_fallback_format({hdr_format, VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT});
+            for (VkFormat format : {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+                                    sdr_format, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB})
+                builder.add_fallback_format({format, VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT});
+        }
+        return builder
+            .add_fallback_format({sdr_format, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
+            .add_fallback_format({VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
+            .add_fallback_format({VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
+            .add_fallback_format({VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
             .set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR)
             .set_desired_extent(width, height)
             .add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
-            .build()
-            .value();
+            .build();
+    };
+    auto result = build(display.requested);
+    if (!result && display.requested != Output::SDR)
+        result = build(Output::SDR);
+    if (!result)
+        throw std::runtime_error("Swapchain creation failed: " + result.error().message());
+    auto &vkbSwapchain = result.value();
+    _swapchainImageFormat = vkbSwapchain.image_format;
+    _output = Output::SDR;
+    if (vkbSwapchain.color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && _swapchainImageFormat == hdr_format)
+        _output = Output::ScRGB;
+    else if (vkbSwapchain.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
+        _output = Output::HDR10;
+    else if (vkbSwapchain.color_space == VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT ||
+             vkbSwapchain.color_space == VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT)
+        _output = Output::DisplayP3;
+    // sRGB attachments apply the transfer function in hardware.
+    _encode_srgb = (vkbSwapchain.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+                    vkbSwapchain.color_space == VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT) &&
+                   _swapchainImageFormat != VK_FORMAT_B8G8R8A8_SRGB && _swapchainImageFormat != VK_FORMAT_R8G8B8A8_SRGB;
+    // KWin maps parametric linear and PQ reference whites (80 and 203 nits)
+    // to the same display white. Scale the linear signal AND its content peak
+    // so that KWin applies the same highlight compression to both.
+    _sc_rgb_scale = _output == Output::ScRGB && kde_wayland() ? 80.f / 203.f : 1.f;
+    constexpr const char *names[] = {"SDR", "scRGB", "HDR10 PQ", "Display P3"};
+    Logger::info("[Display] {} | format {} | color space {}{}", names[static_cast<int>(_output)],
+                 int(_swapchainImageFormat), int(vkbSwapchain.color_space),
+                 _output == display.requested ? "" : " (requested output unavailable)");
 
     _swapchainExtent = vkbSwapchain.extent;
     //store swapchain and its related images
     _swapchain = vkbSwapchain.swapchain;
+    update_hdr_metadata();
     _swapchainImages = vkbSwapchain.get_images().value();
     _swapchainImageViews = vkbSwapchain.get_image_views().value();
     _swapchainImageLayouts.assign(_swapchainImages.size(), VK_IMAGE_LAYOUT_UNDEFINED);
+    _presentSemaphores.assign(_swapchainImages.size(), VK_NULL_HANDLE);
+    const VkSemaphoreCreateInfo semaphoreInfo = vkinit::semaphore_create_info();
+    for (VkSemaphore &semaphore : _presentSemaphores)
+    {
+        VK_CHECK(vkCreateSemaphore(_deviceManager->device(), &semaphoreInfo, nullptr, &semaphore));
+    }
 }
 
-void SwapchainManager::destroy_swapchain() const
+void SwapchainManager::update_hdr_metadata()
 {
+    if ((_output != Output::HDR10 && _sc_rgb_scale == 1.f) || !_swapchain) return;
+    const VkDevice device = _deviceManager->device();
+    auto set = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(device, "vkSetHdrMetadataEXT"));
+    if (!set) return;
+    const bool linear = _output == Output::ScRGB;
+    const float peak = display.peak * _sc_rgb_scale;
+    const VkHdrMetadataEXT metadata{
+        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+        .displayPrimaryRed = linear ? VkXYColorEXT{0.64f, 0.33f} : VkXYColorEXT{0.708f, 0.292f},
+        .displayPrimaryGreen = linear ? VkXYColorEXT{0.30f, 0.60f} : VkXYColorEXT{0.170f, 0.797f},
+        .displayPrimaryBlue = linear ? VkXYColorEXT{0.15f, 0.06f} : VkXYColorEXT{0.131f, 0.046f},
+        .whitePoint = {0.3127f, 0.3290f},
+        .maxLuminance = peak,
+        .maxContentLightLevel = peak,
+    };
+    set(device, 1, &_swapchain, &metadata);
+}
+
+void SwapchainManager::destroy_swapchain()
+{
+    for (VkSemaphore semaphore : _presentSemaphores)
+    {
+        vkDestroySemaphore(_deviceManager->device(), semaphore, nullptr);
+    }
     // Destroy image views before the swapchain for stricter driver orderliness.
     // (Most drivers tolerate either order, but views reference swapchain images.)
     for (auto view : _swapchainImageViews)
@@ -202,6 +300,9 @@ void SwapchainManager::destroy_swapchain() const
         vkDestroyImageView(_deviceManager->device(), view, nullptr);
     }
     vkDestroySwapchainKHR(_deviceManager->device(), _swapchain, nullptr);
+    _swapchain = VK_NULL_HANDLE;
+    _presentSemaphores.clear();
+    _swapchainImageViews.clear();
 }
 
 void SwapchainManager::resize_swapchain(struct SDL_Window *window)
@@ -216,12 +317,7 @@ void SwapchainManager::resize_swapchain(struct SDL_Window *window)
         return;
     }
 
-    if (_swapchainExtent.width == static_cast<uint32_t>(w) &&
-        _swapchainExtent.height == static_cast<uint32_t>(h))
-    {
-        resize_requested = false;
-        return;
-    }
+    // OUT_OF_DATE/SUBOPTIMAL can require recreation even at the same extent.
 
     // Swapchain images can still be owned by present; waiting for the graphics/present queue
     // is much cheaper than blocking the whole device.

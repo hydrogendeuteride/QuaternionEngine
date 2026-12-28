@@ -278,7 +278,7 @@ void AsyncAssetLoader::pumpMainThread(SceneManager &scene)
                     {
                         if (material && material->data.materialSet)
                         {
-                            _textures->markSetUsed(material->data.materialSet, frame);
+                            _textures->markMaterialUsed(material->data, frame);
                             ++count;
                         }
                     }

@@ -151,8 +151,8 @@ void CloudPass::init(EngineContext *context)
     }
 
     GraphicsPipelineCreateInfo info{};
-    info.vertexShaderPath = _context->getAssets()->shaderPath("fullscreen.vert.spv");
-    info.fragmentShaderPath = _context->getAssets()->shaderPath("clouds.frag.spv");
+    info.vertexShaderPath = _context->getAssets()->shaderPath("common/fullscreen.vert.spv");
+    info.fragmentShaderPath = _context->getAssets()->shaderPath("effects/clouds.frag.spv");
     info.setLayouts = {
         _context->getDescriptorLayouts()->gpuSceneDataLayout(), // set = 0 (sceneData UBO + optional TLAS)
         _inputSetLayout                                         // set = 1 (inputs + voxel grid)
@@ -183,7 +183,7 @@ void CloudPass::init(EngineContext *context)
     // Optional voxel advection compute pipeline (used when VoxelVolumeSettings::animateVoxels is enabled).
     {
         ComputePipelineCreateInfo ci{};
-        ci.shaderPath = _context->getAssets()->shaderPath("cloud_voxel_advect.comp.spv");
+        ci.shaderPath = _context->getAssets()->shaderPath("effects/cloud_voxel_advect.comp.spv");
         ci.descriptorTypes = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         ci.pushConstantSize = sizeof(VolumeVoxelPush);
         ci.pushConstantStages = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -611,6 +611,7 @@ void CloudPass::draw_volume(VkCommandBuffer cmd,
     {
         DescriptorWriter writer;
         writer.write_buffer(0, sceneBuf.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        ctxLocal->writeSceneTextures(writer);
         writer.update_set(deviceManager->device(), globalSet);
     }
 

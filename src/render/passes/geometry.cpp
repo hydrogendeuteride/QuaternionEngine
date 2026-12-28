@@ -21,6 +21,9 @@
 void GeometryPass::init(EngineContext *context)
 {
     _context = context;
+#if VKR_PLANET
+    if (_context->renderer.planets) init_cloud_decks();
+#endif
 }
 
 void GeometryPass::execute(VkCommandBuffer)
@@ -146,7 +149,7 @@ void GeometryPass::draw_geometry(VkCommandBuffer cmd,
         const RenderObject &obj = mainDrawContext.OpaqueSurfaces[i];
         const scene::culling::VisibilityBounds bounds = scene::culling::compute_visibility_bounds(obj);
         if (scene::culling::intersects_view_frustum(obj, bounds, frustum) &&
-            !scene::culling::is_occluded_by_planet(bounds, camera_local, sceneData))
+            !scene::culling::is_occluded_by_planet(obj, bounds, camera_local, sceneData))
         {
             opaque_draws.push_back(static_cast<uint32_t>(i));
         }
@@ -155,15 +158,14 @@ void GeometryPass::draw_geometry(VkCommandBuffer cmd,
     // Texture visibility-driven residency
     if (ctxLocal->textures && !opaque_draws.empty())
     {
-        std::unordered_set<VkDescriptorSet> seen;
+        std::unordered_set<const MaterialInstance *> seen;
         seen.reserve(opaque_draws.size());
         for (uint32_t idx : opaque_draws)
         {
             const RenderObject &r = mainDrawContext.OpaqueSurfaces[idx];
-            VkDescriptorSet set = r.material ? r.material->materialSet : VK_NULL_HANDLE;
-            if (set != VK_NULL_HANDLE && seen.insert(set).second)
+            if (r.material && r.material->materialSet != VK_NULL_HANDLE && seen.insert(r.material).second)
             {
-                ctxLocal->textures->markSetUsed(set, ctxLocal->frameIndex);
+                ctxLocal->textures->markMaterialUsed(*r.material, ctxLocal->frameIndex);
             }
         }
     }
@@ -200,6 +202,7 @@ void GeometryPass::draw_geometry(VkCommandBuffer cmd,
         deviceManager->device(), descriptorLayouts->gpuSceneDataLayout());
     DescriptorWriter writer;
     writer.write_buffer(0, gpuSceneDataBuffer.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    ctxLocal->writeSceneTextures(writer);
     writer.update_set(deviceManager->device(), globalDescriptor);
 
     MaterialPipeline *lastPipeline = nullptr;
@@ -241,7 +244,7 @@ void GeometryPass::draw_geometry(VkCommandBuffer cmd,
                                     &r.material->materialSet, 0, nullptr);
             if (ctxLocal->textures)
             {
-                ctxLocal->textures->markSetUsed(r.material->materialSet, ctxLocal->frameIndex);
+                ctxLocal->textures->markMaterialUsed(*r.material, ctxLocal->frameIndex);
             }
         }
         if (r.indexBuffer != lastIndexBuffer)
@@ -283,6 +286,10 @@ void GeometryPass::draw_geometry(VkCommandBuffer cmd,
     {
         draw(mainDrawContext.OpaqueSurfaces[r]);
     }
+
+#if VKR_PLANET
+    if (_context->renderer.planets) draw_cloud_decks(cmd, *ctxLocal, globalDescriptor);
+#endif
 
     // Transparent surfaces are rendered in a separate Transparent pass after lighting.
 

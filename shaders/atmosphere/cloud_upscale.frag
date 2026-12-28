@@ -27,12 +27,19 @@ layout(push_constant) uniform AtmospherePush
     vec4 beta_rayleigh;
     vec4 beta_mie;
     vec4 jitter_params;
-    vec4 terrain_params;
+    vec4 terrain_params; // xy: terrain, z: blue Mie g, w: cloud type bias
     vec4 cloud_layer;
     vec4 cloud_params;
-    vec4 cloud_color;
+    vec4 cloud_animation; // xy: evolution periods, z: step scale, w: twilight glow reduction
+    vec4 cloud_optics;   // rgb: lighting tint, w: extinction (1/m)
     ivec4 misc;
+    vec4 body_to_world;
+    vec4 detached_haze;
+    vec4 body_shape; // xyz: unit pole, w: polar / equatorial radius
+    vec4 haze_band;  // xy: |sin latitude| where the polar haze starts and saturates, z: equator share
 } pc;
+
+#include "atmosphere/include/body_shape.glsl"
 
 #include "atmosphere/include/constants.glsl"
 #include "atmosphere/include/planet_heightmap.glsl"
@@ -101,8 +108,8 @@ void main()
     float atmRadius = pc.atmosphere_params.x;
     float boundRadius = (wantAtmosphere && atmRadius > planetRadius) ? atmRadius : rTop;
 
-    vec3 camLocal = inCamLocal;
-    vec3 rd = normalize(inWorldRay);
+    vec3 camLocal = sphere_point(inCamLocal);
+    vec3 rd = normalize(shape_to_sphere(inWorldRay));
     vec3 center = pc.planet_center_radius.xyz;
 
     float tStart;
@@ -122,7 +129,20 @@ void main()
     }
 
     ivec2 lowSize = textureSize(cloudSegmentLowResTex, 0);
-    ivec2 baseCoord = clamp(ivec2(gl_FragCoord.xy) / 2, ivec2(0), lowSize - ivec2(1));
+    ivec2 baseCoord = clamp(ivec2(inUV * vec2(lowSize)), ivec2(0), lowSize - ivec2(1));
+
+    // At full resolution this pass is a resolve, not an upscale. Re-filtering
+    // the 3x3 neighborhood here erases the volume detail we just raymarched.
+    if (all(equal(lowSize, textureSize(posTex, 0))))
+    {
+        vec4 directSegment = texelFetch(cloudSegmentLowResTex, baseCoord, 0);
+        if (segment_count(directSegment) > 0)
+        {
+            outCloudLighting = texelFetch(cloudLightingLowResTex, baseCoord, 0);
+            outCloudSegment = analyticSegments;
+        }
+        return;
+    }
 
     float analyticLen = max(segment_total_length(analyticSegments), 1e-3);
     float countScale = float(max(analyticCount, 1));

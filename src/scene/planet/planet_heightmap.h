@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,8 @@ namespace planet
         std::vector<float> texels; // normalized variance [0..1], row-major
     };
 
+    struct HeightTile;
+
     struct HeightFace
     {
         uint32_t width = 0;
@@ -30,6 +33,21 @@ namespace planet
         std::vector<uint16_t> texels; // normalized integer values, row-major
         std::vector<HeightMip> mips; // Mean/downsampled mip levels starting at level 1
         std::vector<HeightVarianceMip> variance_mips; // Variance mip levels matching `mips`
+        std::vector<std::shared_ptr<const HeightTile>> detail_tiles;
+    };
+
+    struct HeightTile
+    {
+        uint32_t level = 0;
+        uint32_t x = 0;
+        uint32_t y = 0;
+        HeightFace data;
+    };
+
+    struct SurfaceHeight
+    {
+        float height;
+        float detail_weight;
     };
 
     using HeightFaceSet = std::array<HeightFace, 6>;
@@ -55,6 +73,10 @@ namespace planet
     // u, v are in [0..1] range (clamped internally).
     // Returns a normalized height value in [0..1]. mip_level=0 samples the base level.
     float sample_height(const HeightFace &face, float u, float v, uint32_t mip_level = 0);
+
+    // A zero patch resolution requests full detail for a point query.
+    SurfaceHeight sample_surface_height(const HeightFace &face, float u, float v, uint32_t base_mip = 0,
+                                        uint32_t patch_level = 0, uint32_t patch_resolution = 0);
 
     // Sample normalized local height variance in [0..1]. mip_level=0 returns 0.
     float sample_height_variance(const HeightFace &face, float u, float v, uint32_t mip_level = 0);

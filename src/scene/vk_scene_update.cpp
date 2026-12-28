@@ -4,7 +4,6 @@
 #include "core/context.h"
 #include "core/frame/resources.h"
 #include "core/util/logger.h"
-#include "scene/planet/planet_system.h"
 
 #include <glm/gtc/matrix_transform.hpp>
 #include "glm/gtx/norm.inl"
@@ -12,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <limits>
 #include <cmath>
 
 namespace
@@ -27,6 +27,9 @@ namespace
         m[3][2] = z_near;
         return m;
     }
+
+    constexpr float kCameraNearZ = 0.1f;
+    constexpr float kShadowSplitLambda = 0.93f;
 
     void tag_owner_surfaces(DrawContext &draw_context,
                             RenderObject::OwnerType type,
@@ -75,27 +78,36 @@ void SceneManager::update_scene()
     recenterFloatingOriginIfNeeded();
 
     const WorldVec3 origin_world = get_world_origin();
-    _camera_position_local = world_to_local(mainCamera.position_world, origin_world);
+    const auto camera = mainCamera.world_position();
+    _render_origin = StellarPosition(origin_world);
+    const auto delta = camera.relative_to(_render_origin);
+    // At galactic distances a rounded floating origin can be kilometres from the eye.
+    if (glm::dot(delta, delta) > 65536.0 * 65536.0)
+        _render_origin = _render_origin.translated(snap_world(delta, 1024.0));
+    _camera_position_local = glm::vec3(camera.relative_to(_render_origin));
 
+#if VKR_MESH
     syncDynamicRootColliderBodies();
     emitDynamicGLTFInstances(origin_world, dt);
     syncColliders();
     emitDynamicMeshInstances(origin_world);
     emitDynamicDecals(origin_world);
+#endif
 
     updateViewProjectionData();
+    updateSunlight(origin_world);
     updateDirectionalShadowData();
     updateRayTracingSceneData(origin_world);
 
     sceneData.timeParams = glm::vec4(_elapsedTime, _deltaTime, 0.0f, 0.0f);
-    if (_planetSystem)
-    {
-        _planetSystem->update_and_emit(*this, mainDrawContext);
-    }
+    PlanetShadowSummary planet_summary{};
+#if VKR_PLANET
+    planet_summary = updatePlanets(origin_world);
+#endif
 
     const PunctualLightSummary punctual_summary = updatePunctualLightData(origin_world);
-    const uint32_t planet_occluder_count = updatePlanetOccluders(origin_world);
-    sceneData.lightCounts = glm::uvec4(punctual_summary.point_count, punctual_summary.spot_count, planet_occluder_count, 0u);
+    sceneData.lightCounts = glm::uvec4(punctual_summary.point_count, punctual_summary.spot_count,
+                                       planet_summary.occluder_count, planet_summary.ring_count);
 
     const auto end = std::chrono::system_clock::now();
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
@@ -129,6 +141,8 @@ void SceneManager::resetMainDrawContext()
     mainDrawContext.TransparentSurfaces.clear();
     mainDrawContext.MeshVfxSurfaces.clear();
     mainDrawContext.Decals.clear();
+    mainDrawContext.PlanetPoints.clear();
+    mainDrawContext.CloudDecks.clear();
     mainDrawContext.nextID = 1;
     mainDrawContext.gltfNodeLocalOverrides = nullptr;
 }
@@ -176,6 +190,7 @@ void SceneManager::recenterFloatingOriginIfNeeded()
     }
 }
 
+#if VKR_MESH
 void SceneManager::emitDynamicGLTFInstances(const WorldVec3 &origin_world, float dt)
 {
     static int debug_gltf_emit_logs = 0;
@@ -192,6 +207,8 @@ void SceneManager::emitDynamicGLTFInstances(const WorldVec3 &origin_world, float
             inst.scene->updateAnimation(dt, inst.animation);
         }
 
+        if (!inst.visible) continue;
+
         const size_t opaque_start = mainDrawContext.OpaqueSurfaces.size();
         const size_t transparent_start = mainDrawContext.TransparentSurfaces.size();
         const size_t mesh_vfx_start = mainDrawContext.MeshVfxSurfaces.size();
@@ -199,8 +216,12 @@ void SceneManager::emitDynamicGLTFInstances(const WorldVec3 &origin_world, float
         mainDrawContext.gltfNodeLocalOverrides =
             inst.nodeLocalOverrides.empty() ? nullptr : &inst.nodeLocalOverrides;
 
-        const glm::vec3 t_local = world_to_local(inst.translation_world, origin_world);
-        const glm::mat4 instance_transform = make_trs_matrix(t_local, inst.rotation, inst.scale);
+        const glm::vec3 t_local = glm::vec3(inst.position.relative_to(_render_origin));
+        const glm::mat4 instance_transform =
+                glm::translate(glm::mat4(1.0f), t_local) *
+                glm::mat4_cast(inst.rotation) *
+                glm::mat4_cast(inst.visual_rotation) *
+                glm::scale(glm::mat4(1.0f), inst.scale);
         inst.scene->Draw(instance_transform, mainDrawContext);
         mainDrawContext.gltfNodeLocalOverrides = nullptr;
 
@@ -244,7 +265,7 @@ void SceneManager::emitDynamicMeshInstances(const WorldVec3 &origin_world)
             continue;
         }
 
-        const glm::vec3 t_local = world_to_local(inst.translation_world, origin_world);
+        const glm::vec3 t_local = glm::vec3(inst.position.relative_to(_render_origin));
         const glm::mat4 instance_transform = make_trs_matrix(t_local, inst.rotation, inst.scale);
 
         uint32_t surface_index = 0;
@@ -316,7 +337,7 @@ void SceneManager::emitDynamicDecals(const WorldVec3 &origin_world)
         const DecalInstance &src = ordered[i]->second;
         DecalDraw d{};
         d.shape = src.shape;
-        d.center_local = world_to_local(src.center_world, origin_world);
+        d.center_local = glm::vec3(-_render_origin.relative_to(src.center_world));
         d.rotation = src.rotation;
         d.half_extents = src.half_extents;
         d.albedoHandle = src.albedoHandle;
@@ -327,6 +348,7 @@ void SceneManager::emitDynamicDecals(const WorldVec3 &origin_world)
         mainDrawContext.Decals.push_back(d);
     }
 }
+#endif
 
 void SceneManager::updateViewProjectionData()
 {
@@ -345,7 +367,7 @@ void SceneManager::updateViewProjectionData()
 
     const float aspect = static_cast<float>(logical_extent.width) /
                          static_cast<float>(logical_extent.height);
-    glm::mat4 projection = make_reversed_infinite_perspective(fov, aspect, 0.1f);
+    glm::mat4 projection = make_reversed_infinite_perspective(fov, aspect, kCameraNearZ);
     projection[1][1] *= -1.0f;
 
     sceneData.view = view;
@@ -353,19 +375,30 @@ void SceneManager::updateViewProjectionData()
     sceneData.viewproj = projection * view;
 }
 
+void SceneManager::updateSunlight(const WorldVec3 &origin_world)
+{
+    sceneData.sunPositionRadius = glm::vec4(0.0f);
+    sceneData.sunlightColor = _sunlight_color;
+    glm::vec3 direction = _sunlight_direction;
+    sceneData.atmosphereSurface = glm::vec4(0.0f);
+    sceneData.atmosphereIrradiance = glm::vec4(0.0f);
+    sceneData.atmosphereTerrain = glm::vec4(0.0f);
+#if VKR_PLANET
+    if (_planetSystem) update_planet_light(direction);
+#endif
+    sceneData.sunlightDirection = glm::vec4(direction, sceneData.sunlightDirection.w);
+}
+
 void SceneManager::updateDirectionalShadowData()
 {
-    static const float kAheadBlend[kShadowCascadeCount] = {0.2f, 0.5f, 0.75f, 1.0f};
-
     const glm::vec3 cam_pos = _camera_position_local;
     const glm::mat4 cam_rot = mainCamera.getRotationMatrix();
     const glm::vec3 cam_fwd = -glm::vec3(cam_rot[2]);
+    const glm::vec3 cam_right = glm::normalize(glm::vec3(cam_rot[0]));
+    const glm::vec3 cam_up = glm::normalize(glm::vec3(cam_rot[1]));
 
-    glm::vec3 light_dir = glm::normalize(-glm::vec3(sceneData.sunlightDirection));
-    if (glm::length(light_dir) < 1.0e-5f)
-    {
-        light_dir = glm::vec3(0.0f, -1.0f, 0.0f);
-    }
+    const glm::vec3 light_dir =
+        normalize_or_fallback(-glm::vec3(sceneData.sunlightDirection), glm::vec3(0.0f, -1.0f, 0.0f));
 
     const glm::vec3 world_up(0.0f, 1.0f, 0.0f);
     const glm::vec3 ref_up =
@@ -383,20 +416,69 @@ void SceneManager::updateDirectionalShadowData()
         return std::ldexp(kShadowClipBaseRadius, level);
     };
 
+    VkExtent2D logical_extent{kRenderWidth, kRenderHeight};
+    if (_context)
+    {
+        const VkExtent2D ctx_extent = _context->getLogicalRenderExtent();
+        if (ctx_extent.width > 0 && ctx_extent.height > 0)
+        {
+            logical_extent = ctx_extent;
+        }
+    }
+
+    const float aspect = static_cast<float>(logical_extent.width) /
+                         static_cast<float>(logical_extent.height);
+    const float tan_half_fov = std::tan(glm::radians(mainCamera.fovDegrees) * 0.5f);
+    const float shadow_far = std::max(kShadowCSMFar, kCameraNearZ + 1.0f);
+
+    std::array<float, kShadowCascadeCount> splits{};
+    for (int ci = 0; ci < kShadowCascadeCount; ++ci)
+    {
+        const float p = static_cast<float>(ci + 1) / static_cast<float>(kShadowCascadeCount);
+        const float log_split = kCameraNearZ * std::pow(shadow_far / kCameraNearZ, p);
+        const float linear_split = kCameraNearZ + (shadow_far - kCameraNearZ) * p;
+        splits[ci] = glm::mix(linear_split, log_split, kShadowSplitLambda);
+    }
+
     sceneData.cascadeSplitsView = glm::vec4(
-        level_radius(0), level_radius(1), level_radius(2), level_radius(3));
+        splits[0], splits[1], splits[2], splits[3]);
 
     for (int ci = 0; ci < kShadowCascadeCount; ++ci)
     {
-        const float radius = level_radius(ci);
+        const float prev_split = (ci == 0) ? kCameraNearZ : splits[ci - 1];
+        const float next_split = splits[ci];
+        const float split_pad = std::max(0.5f, (next_split - prev_split) * 0.05f);
+        const float slice_near = std::max(kCameraNearZ, prev_split - split_pad);
+        const float slice_far = std::min(shadow_far, next_split + split_pad);
+
+        std::array<glm::vec3, 8> corners{};
+        int corner_i = 0;
+        for (float d : {slice_near, slice_far})
+        {
+            const float y = tan_half_fov * d;
+            const float x = y * aspect;
+            const glm::vec3 center = cam_pos + cam_fwd * d;
+            corners[corner_i++] = center - cam_right * x - cam_up * y;
+            corners[corner_i++] = center + cam_right * x - cam_up * y;
+            corners[corner_i++] = center - cam_right * x + cam_up * y;
+            corners[corner_i++] = center + cam_right * x + cam_up * y;
+        }
+
+        glm::vec3 center_target(0.0f);
+        for (const glm::vec3 &corner : corners)
+        {
+            center_target += corner;
+        }
+        center_target /= static_cast<float>(corners.size());
+
+        float radius = 0.0f;
+        for (const glm::vec3 &corner : corners)
+        {
+            radius = std::max(radius, glm::length(corner - center_target));
+        }
+        radius = std::max(radius, level_radius(0));
+
         const float cover = radius * kShadowCascadeRadiusScale + kShadowCascadeRadiusMargin;
-
-        const float ahead = radius * 0.5f;
-        const float fu = glm::dot(cam_fwd, right);
-        const float fv = glm::dot(cam_fwd, up);
-        const glm::vec3 ahead_xy = (right * fu + up * fv) * (ahead * kAheadBlend[ci]);
-
-        const glm::vec3 center_target = cam_pos + ahead_xy;
         const float u = glm::dot(center_target, right);
         const float v = glm::dot(center_target, up);
 
@@ -406,10 +488,11 @@ void SceneManager::updateDirectionalShadowData()
         const float v_snapped = std::round(v / texel) * texel;
         const glm::vec3 center = center_target + right * (u_snapped - u) + up * (v_snapped - v);
 
-        const float pullback = glm::max(kShadowClipPullbackMin, cover * kShadowClipPullbackFactor);
-        const glm::vec3 eye = center - light_dir * pullback;
+        const float pullback = glm::max(kShadowClipPullbackMin,
+                                        radius + cover * kShadowClipPullbackFactor);
+        const glm::vec3 eye = center + light_dir * pullback;
         const glm::mat4 view = glm::lookAtRH(eye, center, up);
-        const float z_far = pullback + cover * kShadowClipForwardFactor + kShadowClipZPadding;
+        const float z_far = pullback + radius + cover * kShadowClipForwardFactor + kShadowClipZPadding;
         const glm::mat4 proj = glm::orthoRH_ZO(-cover, cover, -cover, cover, 0.2f, z_far);
         const glm::mat4 light_vp = proj * view;
 
@@ -433,61 +516,21 @@ void SceneManager::updateRayTracingSceneData(const WorldVec3 &origin_world)
     sceneData.rtOptions = glm::uvec4(rt_enabled, ss.hybridRayCascadesMask, ss.mode, _context->reflectionMode);
 
     float planet_receiver_shadow_maps = 0.0f;
-    if (ss.enabled && ss.mode == 2u && _planetSystem && _planetSystem->enabled())
+#if VKR_PLANET
+    if (ss.enabled && ss.mode == 2u && planet_in_cascades()) planet_receiver_shadow_maps = 1.0f;
+#endif
+
+    float sun_angle = glm::radians(std::max(0.0f, ss.planetSunAngularRadiusDeg));
+    if (sceneData.sunPositionRadius.w > 0.0f)
     {
-        auto point_in_any_cascade = [&](const glm::vec3 &p_local) -> bool
-        {
-            for (int ci = 0; ci < kShadowCascadeCount; ++ci)
-            {
-                const glm::vec4 clip = sceneData.lightViewProjCascades[ci] * glm::vec4(p_local, 1.0f);
-                if (std::abs(clip.w) < 1.0e-6f)
-                {
-                    continue;
-                }
-
-                const glm::vec3 ndc = glm::vec3(clip) * (1.0f / clip.w);
-                if (std::abs(ndc.x) <= 1.0f &&
-                    std::abs(ndc.y) <= 1.0f &&
-                    ndc.z >= 0.0f &&
-                    ndc.z <= 1.0f)
-                {
-                    return true;
-                }
-            }
-            return false;
-        };
-
-        for (const PlanetSystem::PlanetBody &body : _planetSystem->bodies())
-        {
-            if (!body.visible || body.radius_m <= 0.0)
-            {
-                continue;
-            }
-
-            const WorldVec3 to_cam = mainCamera.position_world - body.center_world;
-            const double dist2 = glm::dot(to_cam, to_cam);
-            if (!(dist2 > 1.0e-16))
-            {
-                continue;
-            }
-
-            const double dist = std::sqrt(dist2);
-            const WorldVec3 dir = to_cam * (1.0 / dist);
-            const WorldVec3 surface_world = body.center_world + dir * body.radius_m;
-            const glm::vec3 surface_local = world_to_local(surface_world, origin_world);
-
-            if (point_in_any_cascade(surface_local))
-            {
-                planet_receiver_shadow_maps = 1.0f;
-                break;
-            }
-        }
+        const float radius = sceneData.sunPositionRadius.w;
+        const float distance = glm::length(glm::vec3(sceneData.sunPositionRadius) - _camera_position_local);
+        sun_angle = std::asin(radius / std::max(distance, radius));
     }
-
     sceneData.rtParams = glm::vec4(ss.hybridRayNoLThreshold,
                                    ss.enabled ? 1.0f : 0.0f,
                                    planet_receiver_shadow_maps,
-                                   glm::radians(std::max(0.0f, ss.planetSunAngularRadiusDeg)));
+                                   sun_angle);
 
     sceneData.shadowTuning = glm::vec4(std::clamp(ss.shadowMinVisibility, 0.0f, 1.0f),
                                        0.0f, 0.0f, 0.0f);
@@ -618,7 +661,7 @@ SceneManager::PunctualLightSummary SceneManager::updatePunctualLightData(const W
     for (uint32_t i = 0; i < point_count; ++i)
     {
         const PointLight &pl = pointLights[_pointShadowOrder[i]];
-        const glm::vec3 pos_local = world_to_local(pl.position_world, origin_world);
+        const glm::vec3 pos_local = glm::vec3(-_render_origin.relative_to(pl.position_world));
         sceneData.punctualLights[i].position_radius = glm::vec4(pos_local, std::max(pl.radius, 0.0001f));
         sceneData.punctualLights[i].color_intensity = glm::vec4(pl.color, pl.intensity);
     }
@@ -631,7 +674,7 @@ SceneManager::PunctualLightSummary SceneManager::updatePunctualLightData(const W
     for (uint32_t i = 0; i < spot_count; ++i)
     {
         const SpotLight &sl = spotLights[_spotShadowOrder[i]];
-        const glm::vec3 pos_local = world_to_local(sl.position_world, origin_world);
+        const glm::vec3 pos_local = glm::vec3(-_render_origin.relative_to(sl.position_world));
         const glm::vec3 dir = normalize_or_fallback(sl.direction, glm::vec3(0.0f, -1.0f, 0.0f));
 
         const float radius = std::max(sl.radius, 0.0001f);
@@ -738,57 +781,4 @@ SceneManager::PunctualLightSummary SceneManager::updatePunctualLightData(const W
         0.0f);
 
     return PunctualLightSummary{point_count, spot_count};
-}
-
-uint32_t SceneManager::updatePlanetOccluders(const WorldVec3 &origin_world)
-{
-    for (glm::vec4 &occluder : sceneData.planetOccluders)
-    {
-        occluder = glm::vec4(0.0f);
-    }
-
-    if (!_planetSystem || !_planetSystem->enabled())
-    {
-        return 0u;
-    }
-
-    struct PlanetCandidate
-    {
-        const PlanetSystem::PlanetBody *body = nullptr;
-        double score = 0.0;
-    };
-
-    std::vector<PlanetCandidate> candidates;
-    candidates.reserve(_planetSystem->bodies().size());
-
-    for (const PlanetSystem::PlanetBody &body : _planetSystem->bodies())
-    {
-        if (!body.visible || !(body.radius_m > 0.0))
-        {
-            continue;
-        }
-
-        const WorldVec3 to_cam = mainCamera.position_world - body.center_world;
-        const double dist2 = glm::dot(to_cam, to_cam);
-        const double dist = (dist2 > 1.0e-16) ? std::sqrt(dist2) : 0.0;
-        const double score = (dist > 0.0) ? (body.radius_m / dist) : 1.0e30;
-        candidates.push_back(PlanetCandidate{&body, score});
-    }
-
-    std::sort(candidates.begin(), candidates.end(),
-              [](const PlanetCandidate &a, const PlanetCandidate &b)
-              {
-                  return a.score > b.score;
-              });
-
-    const uint32_t occluder_count = static_cast<uint32_t>(std::min<size_t>(4, candidates.size()));
-    for (uint32_t i = 0; i < occluder_count; ++i)
-    {
-        const PlanetSystem::PlanetBody &body = *candidates[i].body;
-        const glm::vec3 center_local = world_to_local(body.center_world, origin_world);
-        const float radius_m = static_cast<float>(std::max(0.0, body.radius_m));
-        sceneData.planetOccluders[i] = glm::vec4(center_local, radius_m);
-    }
-
-    return occluder_count;
 }

@@ -9,7 +9,8 @@ void AtmospherePass::draw_cloud_low_res(VkCommandBuffer cmd,
                                         RGImageHandle gbufPos,
                                         RGImageHandle transmittanceLut,
                                         RGImageHandle cloudLighting,
-                                        RGImageHandle cloudSegment)
+                                        RGImageHandle cloudSegment,
+                                        RGImageHandle cloudDepth)
 {
     EngineContext *ctx = context ? context : _context;
     if (!ctx || !ctx->currentFrame)
@@ -21,8 +22,9 @@ void AtmospherePass::draw_cloud_low_res(VkCommandBuffer cmd,
     VkImageView lut_view = resources.image_view(transmittanceLut);
     VkImageView cloud_lighting_view = resources.image_view(cloudLighting);
     VkImageView cloud_segment_view = resources.image_view(cloudSegment);
+    VkImageView cloud_depth_view = resources.image_view(cloudDepth);
     if (pos_view == VK_NULL_HANDLE || lut_view == VK_NULL_HANDLE ||
-        cloud_lighting_view == VK_NULL_HANDLE || cloud_segment_view == VK_NULL_HANDLE)
+        cloud_lighting_view == VK_NULL_HANDLE || cloud_segment_view == VK_NULL_HANDLE || cloud_depth_view == VK_NULL_HANDLE)
     {
         return;
     }
@@ -91,7 +93,7 @@ void AtmospherePass::draw_cloud_low_res(VkCommandBuffer cmd,
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     writer.write_image(3, noise_view, ctx->getSamplers()->linearRepeatClampEdge(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-    writer.write_image(4, noise_view_3d, ctx->getSamplers()->linearRepeatClampEdge(),
+    writer.write_image(4, noise_view_3d, ctx->getSamplers()->defaultLinear(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     writer.write_image(5, jitter_view, ctx->getSamplers()->defaultNearest(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -100,6 +102,27 @@ void AtmospherePass::draw_cloud_low_res(VkCommandBuffer cmd,
         writer.write_image(6 + static_cast<int>(i), terrain_height_views[i], ctx->getSamplers()->linearClampEdge(),
                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     }
+    const auto *body = body_selection.body;
+    const bool textured_deck = body && !body->cloud_deck.albedo_dir.empty() && ctx->textures;
+    for (size_t i = 0; i < 6; ++i)
+    {
+        VkImageView view = VK_NULL_HANDLE;
+        if (textured_deck)
+        {
+            ctx->textures->markUsed(body->cloud_faces[i], ctx->frameIndex);
+            view = ctx->textures->imageView(body->cloud_faces[i]);
+            if (!view)
+            {
+                ctx->textures->markUsed(body->cloud_previews[i], ctx->frameIndex);
+                view = ctx->textures->imageView(body->cloud_previews[i]);
+            }
+        }
+        writer.write_image(13 + static_cast<int>(i), view ? view : assets->fallbackWhiteView(),
+                           ctx->getSamplers()->linearClampEdge(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    }
+    const AllocatedBuffer features = upload_cloud_features(*ctx, body_selection.body);
+    writer.write_buffer(12, features.buffer, sizeof(CloudFeaturesUBO), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
     writer.update_set(ctx->getDevice()->device(), input_set);
 
     if (!ctx->pipelines->getGraphics("atmosphere.cloud_lowres", _cloudLowResPipeline, _cloudLowResPipelineLayout))
@@ -129,12 +152,17 @@ void AtmospherePass::draw_cloud_temporal(VkCommandBuffer cmd,
                                          VkExtent2D extent,
                                          RGImageHandle cloudLightingCurrent,
                                          RGImageHandle cloudSegmentCurrent,
+                                         RGImageHandle cloudDepthCurrent,
                                          RGImageHandle cloudLightingHistoryPrev,
                                          RGImageHandle cloudSegmentHistoryPrev,
                                          RGImageHandle cloudLightingHistoryNext,
                                          RGImageHandle cloudSegmentHistoryNext,
                                          const glm::mat4 &previousViewProj,
-                                         const glm::vec3 &originDeltaLocal,
+                                         const glm::vec3 &previousPlanetCenter,
+                                         const glm::vec4 &planetCenterRadius,
+                                         const glm::vec4 &bodyToWorld,
+                                         const glm::vec4 &bodyShape,
+                                         const glm::vec4 &previousBodyToWorld,
                                          bool historyValid)
 {
     (void)cloudLightingHistoryNext;
@@ -154,7 +182,9 @@ void AtmospherePass::draw_cloud_temporal(VkCommandBuffer cmd,
 
     VkImageView cloud_lighting_current_view = resources.image_view(cloudLightingCurrent);
     VkImageView cloud_segment_current_view = resources.image_view(cloudSegmentCurrent);
-    if (cloud_lighting_current_view == VK_NULL_HANDLE || cloud_segment_current_view == VK_NULL_HANDLE)
+    VkImageView cloud_depth_current_view = resources.image_view(cloudDepthCurrent);
+    if (cloud_lighting_current_view == VK_NULL_HANDLE || cloud_segment_current_view == VK_NULL_HANDLE ||
+        cloud_depth_current_view == VK_NULL_HANDLE)
     {
         return;
     }
@@ -182,13 +212,15 @@ void AtmospherePass::draw_cloud_temporal(VkCommandBuffer cmd,
 
     VkDescriptorSet input_set = ctx->currentFrame->_frameDescriptors.allocate(ctx->getDevice()->device(), _temporalSetLayout);
     DescriptorWriter writer;
-    writer.write_image(0, cloud_lighting_current_view, ctx->getSamplers()->defaultNearest(),
+    writer.write_image(0, cloud_lighting_current_view, ctx->getSamplers()->nearestClampEdge(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-    writer.write_image(1, cloud_segment_current_view, ctx->getSamplers()->defaultNearest(),
+    writer.write_image(1, cloud_segment_current_view, ctx->getSamplers()->nearestClampEdge(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-    writer.write_image(2, cloud_lighting_history_prev_view, ctx->getSamplers()->defaultNearest(),
+    writer.write_image(2, cloud_lighting_history_prev_view, ctx->getSamplers()->linearClampEdge(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-    writer.write_image(3, cloud_segment_history_prev_view, ctx->getSamplers()->defaultNearest(),
+    writer.write_image(3, cloud_segment_history_prev_view, ctx->getSamplers()->nearestClampEdge(),
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(4, cloud_depth_current_view, ctx->getSamplers()->nearestClampEdge(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     writer.update_set(ctx->getDevice()->device(), input_set);
 
@@ -199,12 +231,13 @@ void AtmospherePass::draw_cloud_temporal(VkCommandBuffer cmd,
 
     CloudTemporalPush push{};
     push.previous_view_proj = previousViewProj;
-    push.origin_delta_blend = glm::vec4(originDeltaLocal, 0.85f);
-    push.viewport_params = glm::vec4(
-        static_cast<float>(extent.width),
-        static_cast<float>(extent.height),
-        1.0f / static_cast<float>(std::max(1u, extent.width)),
-        1.0f / static_cast<float>(std::max(1u, extent.height)));
+    const float history_blend = ctx->planetClouds.resolutionDiv <= 1 ? 0.65f : 0.82f;
+    push.previous_center_blend = glm::vec4(previousPlanetCenter, history_blend);
+    push.previous_body_to_world = previousBodyToWorld;
+    push.planet_center_radius = planetCenterRadius;
+    push.body_to_world = bodyToWorld;
+    push.body_shape = bodyShape;
+    push.cloud_motion = glm::vec4(ctx->planetClouds.windSpeed, ctx->planetClouds.windAngleRad, 0.0f, 0.0f);
     push.misc = glm::ivec4(historyValid ? 1 : 0, 0, 0, 0);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _cloudTemporalPipeline);
@@ -333,6 +366,10 @@ void AtmospherePass::draw_composite(VkCommandBuffer cmd,
                                     RGImageHandle hdrInput,
                                     RGImageHandle gbufPos,
                                     RGImageHandle transmittanceLut,
+                                    RGImageHandle skyViewLut,
+                                    RGImageHandle skyViewOpticalDepthLut,
+                                    RGImageHandle aerialLut,
+                                    RGImageHandle aerialOpticalDepthLut,
                                     RGImageHandle cloudLightingResolved,
                                     RGImageHandle cloudSegmentResolved)
 {
@@ -351,6 +388,10 @@ void AtmospherePass::draw_composite(VkCommandBuffer cmd,
     VkImageView hdr_view = resources.image_view(hdrInput);
     VkImageView pos_view = resources.image_view(gbufPos);
     VkImageView lut_view = resources.image_view(transmittanceLut);
+    VkImageView sky_view = resources.image_view(skyViewLut);
+    VkImageView sky_od_view = resources.image_view(skyViewOpticalDepthLut);
+    VkImageView aerial_view = resources.image_view(aerialLut);
+    VkImageView aerial_od_view = resources.image_view(aerialOpticalDepthLut);
     if (hdr_view == VK_NULL_HANDLE || pos_view == VK_NULL_HANDLE || lut_view == VK_NULL_HANDLE)
     {
         return;
@@ -402,8 +443,25 @@ void AtmospherePass::draw_composite(VkCommandBuffer cmd,
     {
         cloud_segment_resolved_view = assets->fallbackBlackView();
     }
+    if (sky_view == VK_NULL_HANDLE)
+    {
+        sky_view = assets->fallbackBlackView();
+    }
+    if (sky_od_view == VK_NULL_HANDLE)
+    {
+        sky_od_view = assets->fallbackBlackView();
+    }
+    if (aerial_view == VK_NULL_HANDLE)
+    {
+        aerial_view = _blackFallback3D.imageView;
+    }
+    if (aerial_od_view == VK_NULL_HANDLE)
+    {
+        aerial_od_view = _blackFallback3D.imageView;
+    }
     if (overlay_view == VK_NULL_HANDLE || noise_view == VK_NULL_HANDLE || noise_view_3d == VK_NULL_HANDLE ||
-        jitter_view == VK_NULL_HANDLE ||
+        jitter_view == VK_NULL_HANDLE || sky_view == VK_NULL_HANDLE || sky_od_view == VK_NULL_HANDLE ||
+        aerial_view == VK_NULL_HANDLE || aerial_od_view == VK_NULL_HANDLE ||
         cloud_lighting_resolved_view == VK_NULL_HANDLE || cloud_segment_resolved_view == VK_NULL_HANDLE ||
         terrain_height_views[0] == VK_NULL_HANDLE)
     {
@@ -432,7 +490,7 @@ void AtmospherePass::draw_composite(VkCommandBuffer cmd,
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     writer.write_image(6, cloud_segment_resolved_view, ctx->getSamplers()->defaultNearest(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-    writer.write_image(7, noise_view_3d, ctx->getSamplers()->linearRepeatClampEdge(),
+    writer.write_image(7, noise_view_3d, ctx->getSamplers()->defaultLinear(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     writer.write_image(8, jitter_view, ctx->getSamplers()->defaultNearest(),
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -441,6 +499,14 @@ void AtmospherePass::draw_composite(VkCommandBuffer cmd,
         writer.write_image(9 + static_cast<int>(i), terrain_height_views[i], ctx->getSamplers()->linearClampEdge(),
                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     }
+    writer.write_image(15, sky_view, ctx->getSamplers()->linearClampEdge(),
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(16, sky_od_view, ctx->getSamplers()->linearClampEdge(),
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(17, aerial_view, ctx->getSamplers()->linearClampEdge(),
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(18, aerial_od_view, ctx->getSamplers()->linearClampEdge(),
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     writer.update_set(ctx->getDevice()->device(), input_set);
 
     if (!ctx->pipelines->getGraphics("atmosphere.composite", _compositePipeline, _compositePipelineLayout))

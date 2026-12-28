@@ -20,9 +20,9 @@ namespace vk_engine::debug_ui
         ImGui::BeginDisabled(!ss.enabled);
         int mode = static_cast<int>(ss.mode);
         ImGui::TextUnformatted("Shadow Mode");
-        ImGui::RadioButton("Clipmap only", &mode, 0);
+        ImGui::RadioButton("CSM only", &mode, 0);
         ImGui::SameLine();
-        ImGui::RadioButton("Clipmap + RT", &mode, 1);
+        ImGui::RadioButton("CSM + RT", &mode, 1);
         ImGui::SameLine();
         ImGui::RadioButton("RT only", &mode, 2);
         if (!(rq && as) && mode != 0) mode = 0; // guard for unsupported HW
@@ -138,14 +138,17 @@ namespace vk_engine::debug_ui
         ImGui::SliderFloat("Point depth bias", &ss.pointShadowDepthBias, 0.0f, 0.02f, "%.5f");
         ImGui::EndDisabled();
 
-        ImGui::Separator();
-        ImGui::TextUnformatted("Analytic Planet Shadow");
-        ImGui::SliderFloat("Sun angular radius (deg)", &ss.planetSunAngularRadiusDeg, 0.0f, 2.0f, "%.3f");
-        ImGui::TextWrapped("Soft penumbra for planet->scene directional shadows. Set to 0 for a hard edge.");
+        if (eng->_context->renderer.planets)
+        {
+            ImGui::Separator();
+            ImGui::TextUnformatted("Analytic Planet Shadow");
+            ImGui::SliderFloat("Sun angular radius (deg)", &ss.planetSunAngularRadiusDeg, 0.0f, 2.0f, "%.3f");
+            ImGui::TextWrapped("Soft penumbra for planet->scene directional shadows. Set to 0 for a hard edge.");
+        }
 
         ImGui::Separator();
         ImGui::TextWrapped(
-            "Clipmap only: raster PCF+RPDB. Clipmap+RT: PCF assisted by ray query at low N·L. RT only: skip shadow maps and use ray tests only.");
+            "CSM only: raster PCF+RPDB. CSM+RT: PCF assisted by ray query at low N·L. RT only: skip shadow maps and use ray tests only.");
     }
 
     // Render Graph inspection (passes, images, buffers)

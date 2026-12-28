@@ -1,0 +1,78 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "planet_gbuffer_payload.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uHdr;
+layout(set = 0, binding = 1) uniform sampler2D uPosition;
+layout(set = 0, binding = 3) uniform sampler2D uNormal;
+layout(push_constant) uniform MeterPush { vec4 sunDirection; } pc;
+const int BIN_COUNT = 64;
+const float MIN_EV = -16.0;
+const float BIN_EV = 0.5;
+const int TILE_SIZE = 32;
+
+layout(std430, set = 0, binding = 2) buffer OutBuffer
+{
+    uint bins[BIN_COUNT];
+    uint lit_pixels;
+    uint day_weight;
+} out_buf;
+
+shared uint histogram[BIN_COUNT];
+shared uint tile_lit_pixels;
+shared uint tile_day_weight;
+
+void main()
+{
+    uint idx = gl_LocalInvocationIndex;
+    if (idx < BIN_COUNT) histogram[idx] = 0u;
+    if (idx == 0u)
+    {
+        tile_lit_pixels = 0u;
+        tile_day_weight = 0u;
+    }
+    barrier();
+
+    ivec2 extent = min(textureSize(uPosition, 0), textureSize(uHdr, 0));
+    ivec2 tile_start = ivec2(gl_WorkGroupID.xy) * TILE_SIZE;
+    ivec2 tile_end = min(tile_start + TILE_SIZE, extent);
+    ivec2 start = tile_start + ivec2(gl_LocalInvocationID.xy);
+    uint lit_pixels = 0u;
+    uint day_weight = 0u;
+    for (int y = start.y; y < tile_end.y; y += int(gl_WorkGroupSize.y))
+    {
+        for (int x = start.x; x < tile_end.x; x += int(gl_WorkGroupSize.x))
+        {
+            ivec2 p = ivec2(x, y);
+            // Only opaque geometry and ocean surfaces populate the position buffer.
+            float flags = texelFetch(uPosition, p, 0).w;
+            if (flags <= 0.0) continue;
+            vec3 hdr = texelFetch(uHdr, p, 0).rgb;
+            float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+            if (lum < exp2(MIN_EV) || isnan(lum) || isinf(lum)) continue;
+
+            float log_lum = log2(lum);
+            int bin = int(clamp((log_lum - MIN_EV) / BIN_EV, 0.0, float(BIN_COUNT - 1)));
+            vec2 uv = (vec2(p) + 0.5) / vec2(extent);
+            float radius = length(uv * 2.0 - 1.0);
+            uint weight = uint(round(mix(16.0, 1.0, smoothstep(0.0, 1.0, radius))));
+            atomicAdd(histogram[bin], weight);
+            if (decode_planet_gbuffer_is_planet(flags))
+            {
+                float facing = dot(texelFetch(uNormal, p, 0).xyz, pc.sunDirection.xyz);
+                float day = smoothstep(0.0, 0.35, facing) * decode_planet_gbuffer_terrain_sun_vis(flags);
+                day_weight += uint(round(float(weight) * day));
+            }
+            ++lit_pixels;
+        }
+    }
+    if (lit_pixels != 0u) atomicAdd(tile_lit_pixels, lit_pixels);
+    if (day_weight != 0u) atomicAdd(tile_day_weight, day_weight);
+    barrier();
+
+    if (idx < BIN_COUNT && histogram[idx] != 0u) atomicAdd(out_buf.bins[idx], histogram[idx]);
+    if (idx == 0u && tile_lit_pixels != 0u) atomicAdd(out_buf.lit_pixels, tile_lit_pixels);
+    if (idx == 0u && tile_day_weight != 0u) atomicAdd(out_buf.day_weight, tile_day_weight);
+}

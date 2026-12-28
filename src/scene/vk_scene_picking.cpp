@@ -4,7 +4,12 @@
 #include "core/device/images.h"
 #include "core/context.h"
 #include "mesh_bvh.h"
+#include "mesh_occlusion.h"
+#if VKR_PLANET
 #include "scene/planet/planet_system.h"
+#endif
+
+#include "scene/render_object_culling.h"
 
 #include "glm/gtx/transform.hpp"
 #include <glm/gtc/matrix_transform.hpp>
@@ -407,6 +412,22 @@ namespace
         }
     }
 
+    bool intersects_surface(const MeshBVH &mesh, uint32_t node_index, const bvh2::Ray &ray,
+                            const RenderObject &object)
+    {
+        const auto &node = mesh.nodes[node_index];
+        float near_t, far_t;
+        if (!bvh2::intersectRayAABB(ray, node.bounds, ray.tmin, ray.tmax, near_t, far_t)) return false;
+        if (!node.isLeaf)
+            return intersects_surface(mesh, node.left_idx, ray, object) ||
+                   intersects_surface(mesh, node.right_idx, ray, object);
+
+        const uint32_t index = mesh.primitiveRefs[node.object_idx].firstIndex;
+        float t;
+        return index >= object.firstIndex && index - object.firstIndex < object.indexCount &&
+               bvh2::intersectRayPrimitive(ray, mesh.primitives[node.object_idx], ray.tmin, ray.tmax, t);
+    }
+
     // Test whether the clip-space box corners of an object intersect a 2D NDC rectangle.
     // ndcMin/ndcMax are in [-1,1]x[-1,1]. Returns true if any visible corner projects inside.
     bool box_overlaps_ndc_rect(const RenderObject &obj,
@@ -447,6 +468,49 @@ namespace
         return false;
     }
 } // namespace
+
+scene::MeshOcclusion::MeshOcclusion(SceneManager &scene)
+    : _eye(scene.get_camera_local_position())
+{
+    for (const RenderObject &object : scene.getMainDrawContext().OpaqueSurfaces)
+    {
+        if (!object.planet_center_local) _opaque.push_back(&object);
+    }
+}
+
+bool scene::MeshOcclusion::hides(glm::dvec3 camera_to_point, std::string_view owner) const
+{
+    const double distance = glm::length(camera_to_point);
+    if (!(distance > 0.0)) return false;
+    const glm::vec3 direction(camera_to_point / distance);
+    for (const RenderObject *object : _opaque)
+    {
+        if (!owner.empty() && object->ownerName == owner) continue;
+        const MeshBVH *mesh = object->pickBVH;
+        if (!mesh && object->sourceMesh) mesh = object->sourceMesh->bvh.get();
+        if (mesh && !mesh->nodes.empty())
+        {
+            float sphere_t;
+            if (!intersect_ray_sphere(_eye, direction, object->bounds, object->transform, sphere_t)) continue;
+            const glm::mat4 inverse = glm::inverse(object->transform);
+            const glm::vec3 origin(inverse * glm::vec4(_eye, 1.0f));
+            const glm::vec3 dir(inverse * glm::vec4(direction, 0.0f));
+            const float scale = glm::length(dir);
+            if (!(scale > 0.0f)) continue;
+            const glm::vec3 unit = dir / scale;
+            const bvh2::Ray ray({origin.x, origin.y, origin.z}, {unit.x, unit.y, unit.z},
+                                0.0f, static_cast<float>(distance * scale));
+            if (intersects_surface(*mesh, 0, ray, *object)) return true;
+        }
+        else
+        {
+            glm::vec3 hit{};
+            if (intersect_ray_bounds(_eye, direction, *object, hit, nullptr, nullptr, {}) &&
+                glm::length(glm::dvec3(hit) - glm::dvec3(_eye)) < distance) return true;
+        }
+    }
+    return false;
+}
 
 bool SceneManager::pick(const glm::vec2 &mousePosPixels, RenderObject &outObject, WorldVec3 &outWorldPos)
 {
@@ -508,19 +572,36 @@ bool SceneManager::pick(const glm::vec2 &mousePosPixels,
                         -1.0f);
     dirCamera = glm::normalize(dirCamera);
 
-    const WorldVec3 origin_world = get_world_origin();
-    glm::vec3 rayOrigin = world_to_local(mainCamera.position_world, origin_world);
+    const auto eye = mainCamera.world_position();
+    glm::vec3 rayOrigin(eye.relative_to(_render_origin));
     glm::mat4 camRotation = mainCamera.getRotationMatrix();
     glm::vec3 rayDir = glm::normalize(glm::vec3(camRotation * glm::vec4(dirCamera, 0.0f)));
 
     bool anyHit = false;
-    float bestDist2 = std::numeric_limits<float>::max();
+    double bestDist2 = std::numeric_limits<double>::max();
     glm::vec3 bestHitPos{};
 
     // Reset debug info for this pick.
     pickingDebug = {};
 
+#if VKR_PLANET
     PlanetSystem *planets = get_planet_system();
+    const glm::dvec3 sphereRay = glm::normalize(glm::dvec3(rayDir));
+    const auto intersect_planet_sphere = [&](const PlanetSystem::PlanetBody &body, double &distance) {
+        if (!(body.radius_m > 0.0)) return false;
+
+        const glm::dvec3 toCenter = body.position.relative_to(eye);
+        const double along = glm::dot(toCenter, sphereRay);
+        const glm::dvec3 perpendicular = toCenter - along * sphereRay;
+        const double chord2 = body.radius_m * body.radius_m - glm::length2(perpendicular);
+        if (!(chord2 >= 0.0)) return false;
+
+        const double halfChord = std::sqrt(chord2);
+        const double entry = along - halfChord;
+        distance = entry >= 0.0 ? entry : along + halfChord;
+        return distance >= 0.0;
+    };
+
     auto intersect_terrain_planet_sphere = [&](const RenderObject &obj, glm::vec3 &outHitPos) -> bool
     {
         if (!planets)
@@ -541,63 +622,47 @@ bool SceneManager::pick(const glm::vec2 &mousePosPixels,
         }
 
         PlanetSystem::PlanetBody *body = planets->find_body_by_name(obj.ownerName);
-        if (!body || !body->terrain)
-        {
-            return false;
-        }
-
-        const glm::dvec3 ro = glm::dvec3(rayOrigin);
-        const glm::dvec3 rd = glm::dvec3(rayDir);
-        const glm::dvec3 center_local = body->center_world - origin_world;
         // Use the base radius as-is for terrain-planet picking.
         // terrain_height_max_m is too conservative for click picking.
-        const double r = std::max(0.0, body->radius_m);
-        if (!(r > 0.0))
+        double distance = 0.0;
+        if (!body || !body->terrain || !intersect_planet_sphere(*body, distance))
         {
             return false;
         }
 
-        const glm::dvec3 oc = ro - center_local;
-        const double b = glm::dot(oc, rd);
-        const double c = glm::dot(oc, oc) - r * r;
-        const double disc = b * b - c;
-        if (!(disc >= 0.0))
-        {
-            return false;
-        }
-
-        const double s = std::sqrt(disc);
-        const double t0 = -b - s;
-        const double t1 = -b + s;
-        const double t = (t0 >= 0.0) ? t0 : t1;
-        if (!(t >= 0.0))
-        {
-            return false;
-        }
-
-        const glm::dvec3 hit = ro + rd * t;
-        outHitPos = glm::vec3(static_cast<float>(hit.x),
-                              static_cast<float>(hit.y),
-                              static_cast<float>(hit.z));
+        outHitPos = rayOrigin + glm::vec3(sphereRay * distance);
         return true;
     };
+#endif
 
     auto testList = [&](const std::vector<RenderObject> &list)
     {
         for (const RenderObject &obj: list)
         {
+            if (obj.ownerType == RenderObject::OwnerType::GLTFInstance)
+            {
+                const auto bounds = scene::culling::compute_visibility_bounds(obj);
+                const double radius = bounds.sphere_radius_local;
+                const double distance2 = glm::length2(glm::dvec3(bounds.center_local) - glm::dvec3(rayOrigin));
+                const double pixel_angle = static_cast<double>(tanHalfFov) / height;
+                // Subpixel surfaces have no usable mesh hit area. Labels can still pick their owners.
+                if (radius * radius < distance2 * pixel_angle * pixel_angle) continue;
+            }
             glm::vec3 hitPos{};
             BoundsHitDebug localDebug{};
             MeshBVHPickHit localMeshHit{};
             const bool hit =
+#if VKR_PLANET
                 intersect_terrain_planet_sphere(obj, hitPos) ||
+#endif
+
                 intersect_ray_bounds(rayOrigin, rayDir, obj, hitPos, &localDebug, &localMeshHit, options);
             if (!hit)
             {
                 continue;
             }
 
-            float d2 = glm::length2(hitPos - rayOrigin);
+            const double d2 = glm::length2(glm::dvec3(hitPos) - glm::dvec3(rayOrigin));
             if (d2 < bestDist2)
             {
                 bestDist2 = d2;
@@ -644,9 +709,39 @@ bool SceneManager::pick(const glm::vec2 &mousePosPixels,
     testList(mainDrawContext.TransparentSurfaces);
     testList(mainDrawContext.MeshVfxSurfaces);
 
+#if VKR_PLANET
+    // Accept a few pixels around unresolved stars. A nearer terrain or mesh hit wins.
+    if (planets && planets->enabled())
+    {
+        const double tolerance = 8.0 * tanHalfFov / height;
+        for (const auto &star : planets->bodies())
+        {
+            if (!star.sky_visible || (!star.stellar && star.name != _sunlight_body)) continue;
+            const auto delta = star.position.relative_to(eye);
+            double distance = glm::dot(delta, sphereRay);
+            if (distance <= star.radius_m) continue;
+            if (glm::length(delta - distance * sphereRay) > std::max(star.radius_m, distance * tolerance)) continue;
+            double surface = distance;
+            if (intersect_planet_sphere(star, surface)) distance = surface;
+            if (distance * distance >= bestDist2) continue;
+            bestDist2 = distance * distance;
+            anyHit = true;
+            outObject = {};
+            outObject.ownerType = RenderObject::OwnerType::MeshInstance;
+            outObject.ownerName = star.name;
+            outObject.planet_center_local = glm::vec3(star.position.relative_to(_render_origin));
+            outObject.transform = glm::translate(*outObject.planet_center_local);
+            const float radius = float(star.radius_m);
+            outObject.bounds = {glm::vec3(0.0f), radius, glm::vec3(radius), BoundsType::Sphere};
+            bestHitPos = rayOrigin + glm::vec3(sphereRay * distance);
+            pickingDebug = {};
+        }
+    }
+#endif
+
     if (anyHit)
     {
-        outWorldPos = local_to_world(bestHitPos, origin_world);
+        outWorldPos = _render_origin.translated(glm::dvec3(bestHitPos)).rounded();
     }
 
     return anyHit;

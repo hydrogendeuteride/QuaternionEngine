@@ -77,8 +77,8 @@ void DecalPass::init(EngineContext *context)
     };
 
     GraphicsPipelineCreateInfo info{};
-    info.vertexShaderPath = _context->getAssets()->shaderPath("decal.vert.spv");
-    info.fragmentShaderPath = _context->getAssets()->shaderPath("decal.frag.spv");
+    info.vertexShaderPath = _context->getAssets()->shaderPath("effects/decal.vert.spv");
+    info.fragmentShaderPath = _context->getAssets()->shaderPath("effects/decal.frag.spv");
     info.setLayouts.assign(std::begin(layouts), std::end(layouts));
     info.pushConstants = {pushRange};
     info.configure = [this](PipelineBuilder &b)

@@ -44,7 +44,7 @@ void SSRPass::init(EngineContext *context)
 
     // Graphics pipelines: fullscreen triangle, no depth, HDR color attachment.
     GraphicsPipelineCreateInfo baseInfo{};
-    baseInfo.vertexShaderPath = _context->getAssets()->shaderPath("fullscreen.vert.spv");
+    baseInfo.vertexShaderPath = _context->getAssets()->shaderPath("common/fullscreen.vert.spv");
     baseInfo.setLayouts = {
         _context->getDescriptorLayouts()->gpuSceneDataLayout(), // set = 0 (sceneData UBO + optional TLAS)
         _inputSetLayout                                         // set = 1 (HDR + GBuffer)
@@ -66,7 +66,7 @@ void SSRPass::init(EngineContext *context)
 
     // Non-RT variant (pure screen-space reflections).
     GraphicsPipelineCreateInfo infoNoRT = baseInfo;
-    infoNoRT.fragmentShaderPath = _context->getAssets()->shaderPath("ssr.frag.spv");
+    infoNoRT.fragmentShaderPath = _context->getAssets()->shaderPath("post/ssr.frag.spv");
     _context->pipelines->createGraphicsPipeline("ssr.nort", infoNoRT);
 
     // RT-assisted variant (SSR + ray-query fallback using TLAS).
@@ -75,7 +75,7 @@ void SSRPass::init(EngineContext *context)
     {
         _rtPipelineCreateAttempted = true;
         GraphicsPipelineCreateInfo infoRT = baseInfo;
-        infoRT.fragmentShaderPath = _context->getAssets()->shaderPath("ssr_rt.frag.spv");
+        infoRT.fragmentShaderPath = _context->getAssets()->shaderPath("post/ssr_rt.frag.spv");
         _context->pipelines->createGraphicsPipeline("ssr.rt", infoRT);
     }
     else
@@ -199,7 +199,7 @@ void SSRPass::draw_ssr(VkCommandBuffer cmd,
                 _rtPipelineCreateAttempted = true;
 
                 GraphicsPipelineCreateInfo baseInfo{};
-                baseInfo.vertexShaderPath = ctxLocal->getAssets()->shaderPath("fullscreen.vert.spv");
+                baseInfo.vertexShaderPath = ctxLocal->getAssets()->shaderPath("common/fullscreen.vert.spv");
                 baseInfo.setLayouts = {
                     descriptorLayouts->gpuSceneDataLayout(), // set = 0 (sceneData UBO + optional TLAS)
                     _inputSetLayout                           // set = 1 (HDR + GBuffer)
@@ -220,7 +220,7 @@ void SSRPass::draw_ssr(VkCommandBuffer cmd,
                 };
 
                 GraphicsPipelineCreateInfo infoRT = baseInfo;
-                infoRT.fragmentShaderPath = ctxLocal->getAssets()->shaderPath("ssr_rt.frag.spv");
+                infoRT.fragmentShaderPath = ctxLocal->getAssets()->shaderPath("post/ssr_rt.frag.spv");
                 if (!pipelineManager->createGraphicsPipeline("ssr.rt", infoRT))
                 {
                     Logger::error("[SSRPass] Failed to build ssr.rt; falling back to non-RT.");
@@ -265,6 +265,7 @@ void SSRPass::draw_ssr(VkCommandBuffer cmd,
         {
             writer.write_acceleration_structure(1, tlas);
         }
+        ctxLocal->writeSceneTextures(writer);
         writer.update_set(deviceManager->device(), globalSet);
     }
 

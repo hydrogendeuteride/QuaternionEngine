@@ -23,6 +23,19 @@ inline bool vmaDebugEnabled()
     return kEnableVmaDebugByDefault;
 }
 
+// Startup features. Mesh rendering owns the depth buffer and deferred targets.
+struct RendererConfig
+{
+    bool mesh = true;
+    bool shadows = true;
+    bool ssr = true;
+    bool planets = true;
+    bool ocean = true;
+    bool atmosphere = true;
+    bool particles = true;
+    bool effects = true;
+};
+
 // Fixed logical render resolution for letterboxed viewport.
 // Internal rendering and camera aspect will target this size
 // even when the window/swapchain size changes.
@@ -40,26 +53,17 @@ inline constexpr uint32_t kShadowMapResolution = 2048;
 inline constexpr float kShadowCascadeRadiusScale = 1.1f;
 // Additive XY margin in world units beyond the scaled half-size
 inline constexpr float kShadowCascadeRadiusMargin = 2.0f;
-// Clipmap shadow configuration (used when cascades operate in clipmap mode)
-// Base coverage radius of level 0 around the camera (world units). Each level doubles the radius.
+// CSM fitting configuration.
+// Minimum stable radius for the nearest frustum slice fit.
 inline constexpr float kShadowClipBaseRadius = 20.0f;
-// When using dynamic pullback, compute it from the covered XY range of each level.
-// pullback = max(kShadowClipPullbackMin, cover * kShadowClipPullbackFactor)
+// Pullback and forward range are computed from each fitted cascade footprint.
 inline constexpr float kShadowClipPullbackFactor = 1.1f;   // fraction of XY half-size behind center
 inline constexpr float kShadowClipForwardFactor  = 1.1f;   // fraction of XY half-size in front of center for zFar
-inline constexpr float kShadowClipPullbackMin    = 1.0f;   // lower bound on pullback so near levels don’t collapse
+inline constexpr float kShadowClipPullbackMin    = 1.0f;   // lower bound so near levels do not collapse
 // Additional Z padding for the orthographic frustum along light direction
 inline constexpr float kShadowClipZPadding = 5.0f;
 
-// Shadow quality & filtering
-// Soft cross-fade band between cascades in light-space NDC (0..1)
-inline constexpr float kShadowBorderSmoothNDC = 0.08f;
-// Base PCF radius in texels for cascade 0; higher cascades scale up slightly
-inline constexpr float kShadowPCFBaseRadius   = 1.15f;
-// Additional radius added by the farthest cascade (0..+)
-inline constexpr float kShadowPCFCascadeGain  = 2.0f;
-
-// Raster depth-bias parameters for shadow map rendering (tuned conservatively)
+// Raster depth-bias parameters for punctual shadow maps.
 inline constexpr float kShadowDepthBiasConstant = 1.0f;
 inline constexpr float kShadowDepthBiasSlope    = 1.0f;
 

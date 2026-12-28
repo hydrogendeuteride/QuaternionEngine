@@ -47,7 +47,7 @@ void SceneManager::addMeshInstance(const std::string &name, std::shared_ptr<Mesh
     inst.mesh = std::move(mesh);
     glm::vec3 t{};
     decompose_trs_matrix(transform, t, inst.rotation, inst.scale);
-    inst.translation_world = WorldVec3(t);
+    inst.position = StellarPosition(WorldVec3(t));
     inst.boundsTypeOverride = boundsType;
     dynamicMeshInstances[name] = std::move(inst);
 }
@@ -61,7 +61,7 @@ bool SceneManager::getMeshInstanceTransform(const std::string &name, glm::mat4 &
     }
 
     const MeshInstance &inst = it->second;
-    outTransform = make_trs_matrix(glm::vec3(inst.translation_world), inst.rotation, inst.scale);
+    outTransform = make_trs_matrix(glm::vec3(inst.position.rounded()), inst.rotation, inst.scale);
     return true;
 }
 
@@ -76,7 +76,7 @@ bool SceneManager::setMeshInstanceTransform(const std::string &name, const glm::
     MeshInstance &inst = it->second;
     glm::vec3 t{};
     decompose_trs_matrix(transform, t, inst.rotation, inst.scale);
-    inst.translation_world = WorldVec3(t);
+    inst.position = StellarPosition(WorldVec3(t));
     return true;
 }
 
@@ -89,7 +89,7 @@ bool SceneManager::getMeshInstanceTransformLocal(const std::string &name, glm::m
     }
 
     const MeshInstance &inst = it->second;
-    const glm::vec3 t_local = world_to_local(inst.translation_world, get_world_origin());
+    const glm::vec3 t_local = glm::vec3(inst.position.relative_to(get_world_origin()));
     outTransformLocal = make_trs_matrix(t_local, inst.rotation, inst.scale);
     return true;
 }
@@ -105,8 +105,14 @@ bool SceneManager::setMeshInstanceTransformLocal(const std::string &name, const 
     MeshInstance &inst = it->second;
     glm::vec3 t_local{};
     decompose_trs_matrix(transformLocal, t_local, inst.rotation, inst.scale);
-    inst.translation_world = local_to_world(t_local, get_world_origin());
+    inst.position = StellarPosition::compose(get_world_origin(), t_local);
     return true;
+}
+
+const SceneManager::MeshInstance *SceneManager::findMeshInstance(const std::string &name) const
+{
+    const auto it = dynamicMeshInstances.find(name);
+    return it == dynamicMeshInstances.end() ? nullptr : &it->second;
 }
 
 bool SceneManager::getMeshInstanceTRSWorld(const std::string &name,
@@ -114,16 +120,12 @@ bool SceneManager::getMeshInstanceTRSWorld(const std::string &name,
                                            glm::quat &outRotation,
                                            glm::vec3 &outScale) const
 {
-    auto it = dynamicMeshInstances.find(name);
-    if (it == dynamicMeshInstances.end())
-    {
-        return false;
-    }
+    const auto *inst = findMeshInstance(name);
+    if (!inst) return false;
 
-    const MeshInstance &inst = it->second;
-    outTranslationWorld = inst.translation_world;
-    outRotation = inst.rotation;
-    outScale = inst.scale;
+    outTranslationWorld = inst->position.rounded();
+    outRotation = inst->rotation;
+    outScale = inst->scale;
     return true;
 }
 
@@ -139,7 +141,7 @@ bool SceneManager::setMeshInstanceTRSWorld(const std::string &name,
     }
 
     MeshInstance &inst = it->second;
-    inst.translation_world = translationWorld;
+    inst.position = StellarPosition(translationWorld);
     inst.rotation = rotation;
     inst.scale = scale;
     return true;
@@ -199,6 +201,27 @@ bool SceneManager::setDynamicInstanceTRSWorld(const std::string &name,
 {
     return setMeshInstanceTRSWorld(name, translationWorld, rotation, scale) ||
            setGLTFInstanceTRSWorld(name, translationWorld, rotation, scale);
+}
+
+bool SceneManager::setDynamicInstanceVisualTransform(const std::string &name, const glm::mat4 &transform)
+{
+    return setMeshInstanceTransform(name, transform) || setGLTFInstanceTransform(name, transform, false);
+}
+
+bool SceneManager::setDynamicInstanceVisualTRSWorld(const std::string &name,
+                                                    const StellarPosition &position,
+                                                    const glm::quat &rotation,
+                                                    const glm::vec3 &scale)
+{
+    const auto world = position.rounded();
+    if (setMeshInstanceTRSWorld(name, world, rotation, scale))
+    {
+        dynamicMeshInstances.at(name).position = position;
+        return true;
+    }
+    if (!setGLTFInstanceTRSWorld(name, world, rotation, scale, false)) return false;
+    dynamicGLTFInstances.at(name).position = position;
+    return true;
 }
 
 bool SceneManager::removeDynamicInstance(const std::string &name)
@@ -283,7 +306,7 @@ void SceneManager::addGLTFInstance(const std::string &name, std::shared_ptr<Load
     inst.scene = std::move(scene);
     glm::vec3 t{};
     decompose_trs_matrix(transform, t, inst.rotation, inst.scale);
-    inst.translation_world = WorldVec3(t);
+    inst.position = StellarPosition(WorldVec3(t));
     if (inst.scene && !inst.scene->animations.empty())
     {
         inst.animation.activeAnimation = 0;
@@ -331,6 +354,14 @@ std::shared_ptr<LoadedGLTF> SceneManager::getGLTFInstanceScene(const std::string
     return it != dynamicGLTFInstances.end() ? it->second.scene : nullptr;
 }
 
+bool SceneManager::setGLTFInstanceVisible(const std::string &name, bool visible)
+{
+    auto it = dynamicGLTFInstances.find(name);
+    if (it == dynamicGLTFInstances.end()) return false;
+    it->second.visible = visible;
+    return true;
+}
+
 bool SceneManager::getGLTFInstanceNodeWorldTransform(const std::string &instanceName,
                                                      const std::string &nodeName,
                                                      glm::mat4 &outWorldTransform) const
@@ -348,7 +379,7 @@ bool SceneManager::getGLTFInstanceNodeWorldTransform(const std::string &instance
     }
 
     const GLTFInstance &inst = it->second;
-    const glm::mat4 inst_world = make_trs_matrix(glm::vec3(inst.translation_world), inst.rotation, inst.scale);
+    const glm::mat4 inst_world = make_trs_matrix(glm::vec3(inst.position.rounded()), inst.rotation, inst.scale);
     outWorldTransform = inst_world * node_world;
     return true;
 }
@@ -365,12 +396,12 @@ bool SceneManager::getGLTFInstanceNodeWorldTransformLocal(const std::string &ins
                                                           const std::string &nodeName,
                                                           glm::mat4 &outWorldTransformLocal) const
 {
-    return getGLTFInstanceNodeWorldTransformLocal(instanceName, nodeName, get_world_origin(), outWorldTransformLocal);
+    return getGLTFInstanceNodeWorldTransformLocal(instanceName, nodeName, StellarPosition(get_world_origin()), outWorldTransformLocal);
 }
 
 bool SceneManager::getGLTFInstanceNodeWorldTransformLocal(const std::string &instanceName,
                                                           const std::string &nodeName,
-                                                          const WorldVec3 &origin_world,
+                                                          const StellarPosition &origin_world,
                                                           glm::mat4 &outWorldTransformLocal) const
 {
     auto it = dynamicGLTFInstances.find(instanceName);
@@ -386,7 +417,7 @@ bool SceneManager::getGLTFInstanceNodeWorldTransformLocal(const std::string &ins
     }
 
     const GLTFInstance &inst = it->second;
-    const glm::vec3 t_local = world_to_local(inst.translation_world, origin_world);
+    const glm::vec3 t_local = glm::vec3(inst.position.relative_to(origin_world));
     const glm::mat4 inst_local = make_trs_matrix(t_local, inst.rotation, inst.scale);
     outWorldTransformLocal = inst_local * node_world;
     return true;
@@ -402,7 +433,7 @@ glm::mat4 SceneManager::getGLTFInstanceNodeWorldTransformLocal(const std::string
 
 glm::mat4 SceneManager::getGLTFInstanceNodeWorldTransformLocal(const std::string &instanceName,
                                                                const std::string &nodeName,
-                                                               const WorldVec3 &origin_world) const
+                                                               const StellarPosition &origin_world) const
 {
     glm::mat4 world_local(1.0f);
     (void)getGLTFInstanceNodeWorldTransformLocal(instanceName, nodeName, origin_world, world_local);
@@ -418,11 +449,12 @@ bool SceneManager::getGLTFInstanceTransform(const std::string &name, glm::mat4 &
     }
 
     const GLTFInstance &inst = it->second;
-    outTransform = make_trs_matrix(glm::vec3(inst.translation_world), inst.rotation, inst.scale);
+    outTransform = make_trs_matrix(glm::vec3(inst.position.rounded()), inst.rotation, inst.scale);
     return true;
 }
 
-bool SceneManager::setGLTFInstanceTransform(const std::string &name, const glm::mat4 &transform)
+bool SceneManager::setGLTFInstanceTransform(const std::string &name, const glm::mat4 &transform,
+                                            bool syncPhysicsBody)
 {
     auto it = dynamicGLTFInstances.find(name);
     if (it == dynamicGLTFInstances.end())
@@ -433,7 +465,12 @@ bool SceneManager::setGLTFInstanceTransform(const std::string &name, const glm::
     GLTFInstance &inst = it->second;
     glm::vec3 t{};
     decompose_trs_matrix(transform, t, inst.rotation, inst.scale);
-    inst.translation_world = WorldVec3(t);
+    inst.position = StellarPosition(WorldVec3(t));
+
+    if (!syncPhysicsBody)
+    {
+        return true;
+    }
 
     if (auto body_it = _dynamicRootColliderBodies.find(name); body_it != _dynamicRootColliderBodies.end())
     {
@@ -451,9 +488,9 @@ bool SceneManager::setGLTFInstanceTransform(const std::string &name, const glm::
         }
         if (entry.world && entry.world->is_body_valid(entry.body))
         {
-            const WorldVec3 physics_origin_world =
-                (_context && _context->physics_context) ? _context->physics_context->origin_world() : WorldVec3{0.0, 0.0, 0.0};
-            entry.world->set_transform(entry.body, world_to_local_d(inst.translation_world, physics_origin_world), inst.rotation);
+            const auto physics_origin_world =
+                (_context && _context->physics_context) ? _context->physics_context->origin() : StellarPosition{};
+            entry.world->set_transform(entry.body, inst.position.relative_to(physics_origin_world), inst.rotation);
         }
     }
 
@@ -469,7 +506,7 @@ bool SceneManager::getGLTFInstanceTransformLocal(const std::string &name, glm::m
     }
 
     const GLTFInstance &inst = it->second;
-    const glm::vec3 t_local = world_to_local(inst.translation_world, get_world_origin());
+    const glm::vec3 t_local = glm::vec3(inst.position.relative_to(get_world_origin()));
     outTransformLocal = make_trs_matrix(t_local, inst.rotation, inst.scale);
     return true;
 }
@@ -485,7 +522,7 @@ bool SceneManager::setGLTFInstanceTransformLocal(const std::string &name, const 
     GLTFInstance &inst = it->second;
     glm::vec3 t_local{};
     decompose_trs_matrix(transformLocal, t_local, inst.rotation, inst.scale);
-    inst.translation_world = local_to_world(t_local, get_world_origin());
+    inst.position = StellarPosition::compose(get_world_origin(), t_local);
 
     if (auto body_it = _dynamicRootColliderBodies.find(name); body_it != _dynamicRootColliderBodies.end())
     {
@@ -503,13 +540,19 @@ bool SceneManager::setGLTFInstanceTransformLocal(const std::string &name, const 
         }
         if (entry.world && entry.world->is_body_valid(entry.body))
         {
-            const WorldVec3 physics_origin_world =
-                (_context && _context->physics_context) ? _context->physics_context->origin_world() : WorldVec3{0.0, 0.0, 0.0};
-            entry.world->set_transform(entry.body, world_to_local_d(inst.translation_world, physics_origin_world), inst.rotation);
+            const auto physics_origin_world =
+                (_context && _context->physics_context) ? _context->physics_context->origin() : StellarPosition{};
+            entry.world->set_transform(entry.body, inst.position.relative_to(physics_origin_world), inst.rotation);
         }
     }
 
     return true;
+}
+
+const SceneManager::GLTFInstance *SceneManager::findGLTFInstance(const std::string &name) const
+{
+    const auto it = dynamicGLTFInstances.find(name);
+    return it == dynamicGLTFInstances.end() ? nullptr : &it->second;
 }
 
 bool SceneManager::getGLTFInstanceTRSWorld(const std::string &name,
@@ -517,23 +560,20 @@ bool SceneManager::getGLTFInstanceTRSWorld(const std::string &name,
                                            glm::quat &outRotation,
                                            glm::vec3 &outScale) const
 {
-    auto it = dynamicGLTFInstances.find(name);
-    if (it == dynamicGLTFInstances.end())
-    {
-        return false;
-    }
+    const auto *inst = findGLTFInstance(name);
+    if (!inst) return false;
 
-    const GLTFInstance &inst = it->second;
-    outTranslationWorld = inst.translation_world;
-    outRotation = inst.rotation;
-    outScale = inst.scale;
+    outTranslationWorld = inst->position.rounded();
+    outRotation = inst->rotation;
+    outScale = inst->scale;
     return true;
 }
 
 bool SceneManager::setGLTFInstanceTRSWorld(const std::string &name,
                                            const WorldVec3 &translationWorld,
                                            const glm::quat &rotation,
-                                           const glm::vec3 &scale)
+                                           const glm::vec3 &scale,
+                                           bool syncPhysicsBody)
 {
     auto it = dynamicGLTFInstances.find(name);
     if (it == dynamicGLTFInstances.end())
@@ -542,9 +582,14 @@ bool SceneManager::setGLTFInstanceTRSWorld(const std::string &name,
     }
 
     GLTFInstance &inst = it->second;
-    inst.translation_world = translationWorld;
+    inst.position = StellarPosition(translationWorld);
     inst.rotation = rotation;
     inst.scale = scale;
+
+    if (!syncPhysicsBody)
+    {
+        return true;
+    }
 
     if (auto body_it = _dynamicRootColliderBodies.find(name); body_it != _dynamicRootColliderBodies.end())
     {
@@ -563,12 +608,34 @@ bool SceneManager::setGLTFInstanceTRSWorld(const std::string &name,
 
         if (entry.world && entry.world->is_body_valid(entry.body))
         {
-            const WorldVec3 physics_origin_world =
-                (_context && _context->physics_context) ? _context->physics_context->origin_world() : WorldVec3{0.0, 0.0, 0.0};
-            entry.world->set_transform(entry.body, world_to_local_d(inst.translation_world, physics_origin_world), inst.rotation);
+            const auto physics_origin_world =
+                (_context && _context->physics_context) ? _context->physics_context->origin() : StellarPosition{};
+            entry.world->set_transform(entry.body, inst.position.relative_to(physics_origin_world), inst.rotation);
         }
     }
 
+    return true;
+}
+
+bool SceneManager::setGLTFInstanceVisualRotation(const std::string &name, const glm::quat &rotation)
+{
+    auto it = dynamicGLTFInstances.find(name);
+    if (it == dynamicGLTFInstances.end())
+    {
+        return false;
+    }
+
+    const glm::quat next = glm::normalize(rotation);
+    if (std::abs(glm::dot(it->second.visual_rotation, next)) > 0.999999f)
+    {
+        return true;
+    }
+
+    it->second.visual_rotation = next;
+    if (auto body_it = _dynamicRootColliderBodies.find(name); body_it != _dynamicRootColliderBodies.end())
+    {
+        return rebuildDynamicRootColliderBody(name, body_it->second, true);
+    }
     return true;
 }
 

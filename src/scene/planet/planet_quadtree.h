@@ -70,14 +70,17 @@ namespace planet
         const std::vector<PatchKey> &visible_leaves() const { return _visible_leaves; }
 
         void update(const WorldVec3 &body_center_world,
+                    const glm::dquat &body_to_world,
                     double radius_m,
+                    double min_height_m,
                     double max_height_m,
                     const WorldVec3 &camera_world,
                     const WorldVec3 &origin_world,
                     const GPUSceneData &scene_data,
                     VkExtent2D logical_extent,
                     uint32_t patch_resolution,
-                    const HeightFaceSet *height_faces = nullptr);
+                    const HeightFaceSet *height_faces = nullptr,
+                    double polar_scale = 1.0); // Polar over equatorial radius.
 
     private:
         Settings _settings{};

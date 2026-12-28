@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 class EngineContext;
+struct FrameResources;
 
 struct RGImageRecord
 {
@@ -18,6 +19,7 @@ struct RGImageRecord
     VkImageView imageView = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent2D extent{0, 0};
+    uint32_t depth = 1;
     VkImageLayout initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	VkPipelineStageFlags2 initialStage = VK_PIPELINE_STAGE_2_NONE;
 	VkAccessFlags2 initialAccess = 0;
@@ -53,8 +55,10 @@ class RGResourceRegistry
 {
 public:
     void init(EngineContext* ctx) { _ctx = ctx; }
+    void shutdown();
 
     void reset();
+    void trim_cache();
 
     RGImageHandle add_imported(const RGImportedImageDesc& d);
     RGImageHandle add_transient(const RGImageDesc& d);
@@ -84,6 +88,31 @@ public:
 	VkAccessFlags2 initial_access(RGBufferHandle h) const;
 
 private:
+    struct CachedImage
+    {
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkExtent2D extent{0, 0};
+        uint32_t depth = 1;
+        VkImageUsageFlags usage = 0;
+        uint32_t last_used = 0;
+        AllocatedImage allocation{};
+    };
+
+    struct CachedBuffer
+    {
+        VkDeviceSize size = 0;
+        VkBufferUsageFlags usage = 0;
+        VmaMemoryUsage memoryUsage = VMA_MEMORY_USAGE_UNKNOWN;
+        uint32_t last_used = 0;
+        AllocatedBuffer allocation{};
+    };
+
+    struct FrameCache
+    {
+        std::unordered_map<std::string, std::vector<CachedImage>> images;
+        std::unordered_map<std::string, std::vector<CachedBuffer>> buffers;
+    };
+
     EngineContext* _ctx = nullptr;
     std::vector<RGImageRecord> _images;
     std::vector<RGBufferRecord> _buffers;
@@ -91,4 +120,8 @@ private:
     // Reverse lookup to avoid duplicate imports of the same VkBuffer/VkImage
     std::unordered_map<VkImage, uint32_t> _imageLookup;
     std::unordered_map<VkBuffer, uint32_t> _bufferLookup;
+
+    std::unordered_map<FrameResources*, FrameCache> _frameCaches;
+    std::unordered_map<std::string, size_t> _imageUseCounts;
+    std::unordered_map<std::string, size_t> _bufferUseCounts;
 };

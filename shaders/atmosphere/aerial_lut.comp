@@ -1,0 +1,138 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform writeonly image3D out_aerial_lut;
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image3D out_aerial_optical_depth_lut;
+layout(set = 0, binding = 2) uniform sampler2D transmittanceLut;
+
+layout(push_constant) uniform AtmosphereAerialPush
+{
+    vec4 planet_center_radius;
+    vec4 atmosphere_params;
+    vec4 beta_rayleigh;
+    vec4 beta_mie;
+    vec4 absorption_color_steps;
+    vec4 camera_local;
+    vec4 sun_dir; // xyz: Sun direction, w: blue Mie g
+    vec4 ray_x;
+    vec4 ray_y;
+    vec4 ray_z;
+    vec4 detached_haze;
+    vec4 body_shape; // xyz: unit pole, w: polar / equatorial radius
+    vec4 haze_band;  // xy: |sin latitude| where the polar haze starts and saturates, z: equator share
+} pc;
+
+#include "atmosphere/include/body_shape.glsl"
+
+#include "atmosphere/include/constants.glsl"
+#include "atmosphere/include/transmittance_lut.glsl"
+#include "atmosphere/include/aerial_lut.glsl"
+#include "atmosphere/include/diffuse_sky.glsl"
+#include "atmosphere/include/phase.glsl"
+
+void main()
+{
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 grid = ivec2(int(AERIAL_LUT_RES));
+    if (coord.x >= grid.x || coord.y >= grid.y)
+    {
+        return;
+    }
+
+    float planetRadius = pc.planet_center_radius.w;
+    float atmRadius = pc.atmosphere_params.x;
+    float Hr = max(pc.atmosphere_params.y, 1.0);
+    float Hm = max(pc.atmosphere_params.z, 1.0);
+    float mieG = clamp(pc.atmosphere_params.w, -0.99, 0.99);
+    vec3 betaR = max(pc.beta_rayleigh.rgb, vec3(0.0));
+    vec3 betaM = max(pc.beta_mie.rgb, vec3(0.0));
+    vec3 absorptionColor = clamp(pc.absorption_color_steps.rgb, vec3(0.0), vec3(1.0));
+    vec3 betaA = absorptionColor * max(pc.beta_mie.w, 0.0);
+    int subSteps = clamp(int(round(pc.absorption_color_steps.w)), 1, 8);
+
+    vec3 camLocal = pc.camera_local.xyz;
+    vec3 center = pc.planet_center_radius.xyz;
+    vec3 sunDir = normalize(pc.sun_dir.xyz);
+
+    vec2 uv = (vec2(coord) + vec2(0.5)) / vec2(grid);
+    vec2 ndc = uv * 2.0 - 1.0;
+    vec3 rd = normalize(pc.ray_x.xyz * ndc.x + pc.ray_y.xyz * ndc.y + pc.ray_z.xyz);
+
+    bool paramsValid = (planetRadius > 0.0) && (atmRadius > planetRadius) &&
+                       (pc.detached_haze.z > 0.0 || any(greaterThan(betaR + betaM + betaA, vec3(0.0))));
+
+    float tBegin;
+    float tSpan;
+    float groundRadius = atmosphere_ground_radius(planetRadius, pc.camera_local.w);
+    bool hasSpan = paramsValid && aerial_lut_span(camLocal, rd, center, groundRadius, atmRadius, tBegin, tSpan);
+
+    vec3 betaRA = betaR + betaA;
+    float invHr = 1.0 / Hr;
+    float invHm = 1.0 / Hm;
+    float planetRadius2 = planetRadius * planetRadius;
+    float cosTheta = dot(rd, sunDir);
+    float phaseR = phase_rayleigh(cosTheta);
+    vec3 phaseM = phase_mie(cosTheta, mieG, pc.sun_dir.w);
+
+    float odR = 0.0;
+    float odM = 0.0;
+    vec3 scatter = vec3(0.0);
+    float tPrev = tBegin;
+
+    for (int slice = 0; slice < int(AERIAL_LUT_SLICES); ++slice)
+    {
+        if (hasSpan)
+        {
+            float wSlice = (float(slice) + 0.5) / AERIAL_LUT_SLICES;
+            float tSlice = aerial_lut_slice_t(tBegin, tSpan, wSlice);
+            float dt = (tSlice - tPrev) / float(subSteps);
+
+            for (int i = 0; i < subSteps; ++i)
+            {
+                float t = tPrev + (float(i) + 0.5) * dt;
+                vec3 p = camLocal + rd * t;
+                vec3 radial = p - center;
+                float r = length(radial);
+                float invR = (r > 0.0) ? (1.0 / r) : 0.0;
+                float height = max(r - planetRadius, 0.0);
+
+                float densR = exp(-height * invHr);
+                float densM = exp(-height * invHm);
+                vec3 tauBefore = betaRA * odR + betaM * odM;
+                odR += densR * dt;
+                odM += densM * dt;
+
+                float bSun = dot(radial, sunDir);
+                float muS = bSun * invR;
+                float d2 = r * r - bSun * bSun;
+                bool inShadow = (bSun < 0.0) && (d2 < planetRadius2);
+                vec3 stepTau = (betaRA * densR + betaM * densM) * dt;
+                vec3 stepIntegral = exp(-tauBefore) * integrate_step_transmittance(stepTau) * dt;
+                if (pc.detached_haze.w > 0.0)
+                {
+                    scatter += stepIntegral * diffuse_sky_scattering(
+                        muS, pc.detached_haze.w, densM, densR * betaR + densM * betaM);
+                }
+                if (!inShadow)
+                {
+                    vec2 amSun = sample_transmittance_air_mass(transmittanceLut, r, muS, planetRadius, atmRadius);
+                    vec2 odSun = amSun * vec2(Hr, Hm);
+                    vec3 attenSun = exp(-(betaRA * odSun.x + betaM * odSun.y));
+                    vec3 rayleigh = densR * betaR + detached_haze_scattering(height, pc.detached_haze.xyz) *
+                                     haze_latitude_weight(radial, pc.body_shape.xyz, pc.haze_band.xyz);
+                    vec3 scatterCoeff = rayleigh * phaseR + densM * betaM * phaseM;
+                    scatter += stepIntegral * attenSun * scatterCoeff;
+                }
+            }
+
+            tPrev = tSlice;
+        }
+
+        ivec3 dst = ivec3(coord, slice);
+        vec2 airMass = min(vec2(odR * invHr, odM * invHm), vec2(TRANSMITTANCE_MAX_AIRMASS));
+        imageStore(out_aerial_lut, dst, vec4(scatter, 1.0));
+        imageStore(out_aerial_optical_depth_lut, dst, vec4(airMass, 0.0, 0.0));
+    }
+}

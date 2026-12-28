@@ -9,6 +9,7 @@
 
 #include "core/frame/resources.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -49,6 +50,7 @@ AllocatedBuffer ResourceManager::create_buffer(size_t allocSize, VkBufferUsageFl
     vmaallocInfo.usage = memoryUsage;
     // Map buffers only when CPU-visible memory is requested
     if (memoryUsage == VMA_MEMORY_USAGE_CPU_TO_GPU ||
+        memoryUsage == VMA_MEMORY_USAGE_GPU_TO_CPU ||
         memoryUsage == VMA_MEMORY_USAGE_CPU_ONLY)
     {
         vmaallocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
@@ -177,6 +179,11 @@ static inline size_t bytes_per_texel(VkFormat fmt)
 {
     switch (fmt)
     {
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R32G32_SFLOAT:
+            return 8;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return 16;
         case VK_FORMAT_R8_UNORM:
         case VK_FORMAT_R8_SRGB:
             return 1;
@@ -424,6 +431,24 @@ void ResourceManager::clear_pending_uploads()
     }
 }
 
+static void finish_buffer_uploads(VkCommandBuffer cmd)
+{
+    // Consumers may be recorded in a later graph on the same queue.
+    const VkMemoryBarrier2 barrier{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+    };
+    const VkDependencyInfo dependency{
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1,
+        .pMemoryBarriers = &barrier,
+    };
+    vkCmdPipelineBarrier2(cmd, &dependency);
+}
+
 void ResourceManager::process_queued_uploads_immediate()
 {
     std::vector<PendingBufferUpload> buffers;
@@ -493,6 +518,11 @@ void ResourceManager::process_queued_uploads_immediate()
                 vkutil::transition_image(cmd, imageUpload.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                          imageUpload.finalLayout);
             }
+        }
+
+        if (!buffers.empty())
+        {
+            finish_buffer_uploads(cmd);
         }
     });
 
@@ -687,6 +717,11 @@ void ResourceManager::register_upload_pass(RenderGraph &graph, FrameResources &f
                     // Transition to final layout for sampling
                     vkutil::transition_image(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, upload.finalLayout);
                 }
+            }
+
+            if (!bufferBindings->empty())
+            {
+                finish_buffer_uploads(cmd);
             }
         });
 

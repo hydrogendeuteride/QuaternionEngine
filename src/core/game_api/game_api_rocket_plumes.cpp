@@ -2,6 +2,8 @@
 #include "core/engine.h"
 #include "core/context.h"
 
+#include <limits>
+
 namespace GameAPI
 {
 
@@ -12,7 +14,7 @@ namespace GameAPI
 void Engine::set_rocket_plumes_enabled(bool enabled)
 {
     if (!_engine || !_engine->_context) return;
-    _engine->_context->enableRocketPlumes = enabled;
+    _engine->_context->enableRocketPlumes = enabled && _engine->_context->renderer.effects;
 }
 
 bool Engine::get_rocket_plumes_enabled() const
@@ -24,7 +26,7 @@ bool Engine::get_rocket_plumes_enabled() const
 bool Engine::get_rocket_plume(size_t index, RocketPlumeSettings& out) const
 {
     if (!_engine || !_engine->_context) return false;
-    if (index >= EngineContext::MAX_ROCKET_PLUMES) return false;
+    if (index >= _engine->_context->rocketPlumes.size()) return false;
 
     const auto& src = _engine->_context->rocketPlumes[index];
 
@@ -44,8 +46,13 @@ bool Engine::get_rocket_plume(size_t index, RocketPlumeSettings& out) const
     out.noiseStrength = src.noiseStrength;
     out.noiseScale = src.noiseScale;
     out.noiseSpeed = src.noiseSpeed;
+    out.sheathStrength = src.sheathStrength;
+    out.sheathRadius = src.sheathRadius;
+    out.sheathWidth = src.sheathWidth;
     out.shockStrength = src.shockStrength;
     out.shockFrequency = src.shockFrequency;
+    out.shockWidth = src.shockWidth;
+    out.shockDecay = src.shockDecay;
     out.softAbsorption = src.softAbsorption;
 
     return true;
@@ -54,7 +61,13 @@ bool Engine::get_rocket_plume(size_t index, RocketPlumeSettings& out) const
 bool Engine::set_rocket_plume(size_t index, const RocketPlumeSettings& settings)
 {
     if (!_engine || !_engine->_context) return false;
-    if (index >= EngineContext::MAX_ROCKET_PLUMES) return false;
+    auto& plumes = _engine->_context->rocketPlumes;
+    if (index >= plumes.max_size() ||
+        index >= static_cast<size_t>(std::numeric_limits<int>::max())) return false;
+    if (index >= plumes.size())
+    {
+        plumes.resize(index + 1);
+    }
 
     auto& dst = _engine->_context->rocketPlumes[index];
 
@@ -74,16 +87,21 @@ bool Engine::set_rocket_plume(size_t index, const RocketPlumeSettings& settings)
     dst.noiseStrength = settings.noiseStrength;
     dst.noiseScale = settings.noiseScale;
     dst.noiseSpeed = settings.noiseSpeed;
+    dst.sheathStrength = settings.sheathStrength;
+    dst.sheathRadius = settings.sheathRadius;
+    dst.sheathWidth = settings.sheathWidth;
     dst.shockStrength = settings.shockStrength;
     dst.shockFrequency = settings.shockFrequency;
+    dst.shockWidth = settings.shockWidth;
+    dst.shockDecay = settings.shockDecay;
     dst.softAbsorption = settings.softAbsorption;
 
     return true;
 }
 
-size_t Engine::get_max_rocket_plumes() const
+size_t Engine::get_rocket_plume_count() const
 {
-    return EngineContext::MAX_ROCKET_PLUMES;
+    return (_engine && _engine->_context) ? _engine->_context->rocketPlumes.size() : 0;
 }
 
 void Engine::set_rocket_plume_noise_texture_path(const std::string& assetPath)

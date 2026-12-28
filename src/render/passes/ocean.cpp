@@ -6,7 +6,6 @@
 #include <cstring>
 #include <unordered_set>
 
-#include "core/assets/ibl_manager.h"
 #include "core/assets/manager.h"
 #include "core/assets/texture_cache.h"
 #include "core/context.h"
@@ -16,6 +15,7 @@
 #include "core/device/resource.h"
 #include "core/device/swapchain.h"
 #include "core/frame/resources.h"
+#include "core/math/finite.h"
 #include "core/pipeline/manager.h"
 #include "core/pipeline/sampler.h"
 #include "core/world.h"
@@ -33,7 +33,6 @@ namespace
     {
         glm::mat4 world_matrix{1.0f};
         glm::vec4 body_center_radius{0.0f};
-        glm::vec4 shell_params{0.0f};
         glm::vec4 atmosphere_center_radius{0.0f};
         glm::vec4 atmosphere_params{0.0f};
         glm::vec4 beta_rayleigh{0.0f};
@@ -48,17 +47,13 @@ namespace
         glm::ivec4 misc{0};
     };
 
-    bool vec3_finite(const glm::vec3 &v)
-    {
-        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-    }
 }
 
 void OceanPass::init(EngineContext *context)
 {
     _context = context;
     if (!_context || !_context->getDevice() || !_context->getDescriptorLayouts() || !_context->pipelines ||
-        !_context->getSwapchain() || !_context->ibl || !_context->ibl->ensureLayout())
+        !_context->getSwapchain())
     {
         return;
     }
@@ -81,10 +76,16 @@ void OceanPass::init(EngineContext *context)
 
     DescriptorLayoutBuilder atmosphereBuilder;
     atmosphereBuilder.add_binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    atmosphereBuilder.add_binding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    atmosphereBuilder.add_binding(3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
     _atmosphereSetLayout = atmosphereBuilder.build(vk_device,
                                                    VK_SHADER_STAGE_FRAGMENT_BIT,
                                                    nullptr,
                                                    VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
+
+    DescriptorLayoutBuilder bathymetry_builder;
+    bathymetry_builder.add_binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    _bathymetrySetLayout = bathymetry_builder.build(vk_device, VK_SHADER_STAGE_FRAGMENT_BIT);
 
     VkPushConstantRange push_range{};
     push_range.offset = 0;
@@ -92,13 +93,13 @@ void OceanPass::init(EngineContext *context)
     push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
     GraphicsPipelineCreateInfo info{};
-    info.vertexShaderPath = _context->getAssets()->shaderPath("ocean.vert.spv");
-    info.fragmentShaderPath = _context->getAssets()->shaderPath("ocean.frag.spv");
+    info.vertexShaderPath = _context->getAssets()->shaderPath("planet/ocean.vert.spv");
+    info.fragmentShaderPath = _context->getAssets()->shaderPath("planet/ocean.frag.spv");
     info.setLayouts = {
         _context->getDescriptorLayouts()->gpuSceneDataLayout(),
         _materialSetLayout,
         _atmosphereSetLayout,
-        _context->ibl->descriptorLayout()
+        _bathymetrySetLayout
     };
     info.pushConstants = {push_range};
     info.configure = [this](PipelineBuilder &b)
@@ -118,16 +119,7 @@ void OceanPass::init(EngineContext *context)
     };
     _context->pipelines->createGraphicsPipeline("ocean.surface", info);
 
-    const uint32_t black = 0x00000000u;
     const uint64_t black64 = 0ull;
-    _fallbackIbl2D = _context->getResources()->create_image(&black,
-                                                            VkExtent3D{1, 1, 1},
-                                                            VK_FORMAT_R8G8B8A8_UNORM,
-                                                            VK_IMAGE_USAGE_SAMPLED_BIT);
-    _fallbackBrdf2D = _context->getResources()->create_image(&black,
-                                                             VkExtent3D{1, 1, 1},
-                                                             VK_FORMAT_R8G8_UNORM,
-                                                             VK_IMAGE_USAGE_SAMPLED_BIT);
     _fallbackTransmittanceLut = _context->getResources()->create_image(&black64,
                                                                        VkExtent3D{1, 1, 1},
                                                                        VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -151,7 +143,8 @@ void OceanPass::register_graph(RenderGraph *graph,
                                RGImageHandle drawHandle,
                                RGImageHandle depthHandle,
                                RGImageHandle surfacePositionHandle,
-                               RGImageHandle transmittanceLut)
+                               RGImageHandle transmittanceLut,
+                               CloudShadowMap cloudShadow)
 {
     if (!graph || !drawHandle.valid() || !depthHandle.valid() || !surfacePositionHandle.valid())
     {
@@ -201,7 +194,7 @@ void OceanPass::register_graph(RenderGraph *graph,
                         const WorldVec3 cam_world = ctx_local->scene->getMainCamera().position_world;
                         for (const PlanetSystem::PlanetBody &body : planets->bodies())
                         {
-                            if (!body.visible || body.radius_m <= 0.0)
+                            if (!body.in_view() || body.radius_m <= 0.0)
                             {
                                 continue;
                             }
@@ -216,7 +209,7 @@ void OceanPass::register_graph(RenderGraph *graph,
                                 continue;
                             }
 
-                            const WorldVec3 delta_world = cam_world - body.center_world;
+                            const WorldVec3 delta_world = cam_world - body.center_world();
                             const double dist2 = glm::dot(delta_world, delta_world);
                             if (!picked || dist2 < best_dist2)
                             {
@@ -258,8 +251,9 @@ void OceanPass::register_graph(RenderGraph *graph,
     graph->add_pass(
         "Ocean",
         RGPassType::Graphics,
-        [drawHandle, depthHandle, surfacePositionHandle, transmittanceLut](RGPassBuilder &builder, EngineContext *ctx)
+        [drawHandle, depthHandle, surfacePositionHandle, transmittanceLut, cloudShadow](RGPassBuilder &builder, EngineContext *ctx)
         {
+            if (cloudShadow.image.valid()) builder.read(cloudShadow.image, RGImageUsage::SampledFragment);
             builder.write_color(drawHandle);
             builder.write_color(surfacePositionHandle);
             builder.write_depth(depthHandle, false /* load existing depth */);
@@ -296,12 +290,12 @@ void OceanPass::register_graph(RenderGraph *graph,
                 }
             }
         },
-        [this, drawHandle, depthHandle, surfacePositionHandle, transmittanceLut](
+        [this, drawHandle, depthHandle, surfacePositionHandle, transmittanceLut, cloudShadow](
             VkCommandBuffer cmd,
             const RGPassResources &resources,
             EngineContext *ctx)
         {
-            draw_ocean(cmd, ctx, resources, drawHandle, depthHandle, surfacePositionHandle, transmittanceLut);
+            draw_ocean(cmd, ctx, resources, drawHandle, depthHandle, surfacePositionHandle, transmittanceLut, cloudShadow);
         });
 }
 
@@ -311,7 +305,8 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
                            RGImageHandle,
                            RGImageHandle,
                            RGImageHandle,
-                           RGImageHandle transmittanceLut) const
+                           RGImageHandle transmittanceLut,
+                           CloudShadowMap cloudShadow) const
 {
     EngineContext *ctx_local = context ? context : _context;
     if (!ctx_local || !ctx_local->currentFrame)
@@ -346,47 +341,6 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
         return;
     }
 
-    VkDescriptorSet ibl_set = VK_NULL_HANDLE;
-    {
-        VkImageView spec_view = ctx_local->ibl->specular().imageView ? ctx_local->ibl->specular().imageView
-                                                                     : _fallbackIbl2D.imageView;
-        VkImageView brdf_view = ctx_local->ibl->brdf().imageView ? ctx_local->ibl->brdf().imageView
-                                                                 : _fallbackBrdf2D.imageView;
-        VkBuffer sh_buffer = ctx_local->ibl->hasSH() ? ctx_local->ibl->shBuffer().buffer : VK_NULL_HANDLE;
-        VkDeviceSize sh_size = sizeof(glm::vec4) * 9;
-
-        AllocatedBuffer sh_zero{};
-        if (sh_buffer == VK_NULL_HANDLE)
-        {
-            sh_zero = resource_manager->create_buffer(sh_size,
-                                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                                      VMA_MEMORY_USAGE_CPU_TO_GPU);
-            std::memset(sh_zero.info.pMappedData, 0, static_cast<size_t>(sh_size));
-            vmaFlushAllocation(device_manager->allocator(), sh_zero.allocation, 0, sh_size);
-            sh_buffer = sh_zero.buffer;
-            ctx_local->currentFrame->_deletionQueue.push_function([resource_manager, sh_zero]()
-            {
-                resource_manager->destroy_buffer(sh_zero);
-            });
-        }
-
-        ibl_set = ctx_local->currentFrame->_frameDescriptors.allocate(device_manager->device(),
-                                                                      ctx_local->ibl->descriptorLayout());
-        DescriptorWriter ibl_writer;
-        ibl_writer.write_image(0,
-                               spec_view,
-                               ctx_local->getSamplers()->defaultLinear(),
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        ibl_writer.write_image(1,
-                               brdf_view,
-                               ctx_local->getSamplers()->defaultLinear(),
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        ibl_writer.write_buffer(2, sh_buffer, sh_size, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
-        ibl_writer.update_set(device_manager->device(), ibl_set);
-    }
-
     VkDescriptorSet atmosphere_set = VK_NULL_HANDLE;
     {
         VkImageView lut_view = transmittanceLut.valid() ? resources.image_view(transmittanceLut) : VK_NULL_HANDLE;
@@ -403,6 +357,22 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
                                       ctx_local->getSamplers()->linearClampEdge(),
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        const std::array<RGImageHandle, 1> maps{cloudShadow.image};
+        for (uint32_t i = 0; i < maps.size(); ++i)
+        {
+            VkImageView view = maps[i].valid() ? resources.image_view(maps[i]) : ctx_local->getAssets()->fallbackWhiteView();
+            atmosphere_writer.write_image(1 + i, view, ctx_local->getSamplers()->linearClampEdge(),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        }
+        AllocatedBuffer shadow_buffer = resource_manager->create_buffer(sizeof(CloudShadowData),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
+        std::memcpy(shadow_buffer.info.pMappedData, &cloudShadow.data, sizeof(CloudShadowData));
+        vmaFlushAllocation(device_manager->allocator(), shadow_buffer.allocation, 0, sizeof(CloudShadowData));
+        ctx_local->currentFrame->_deletionQueue.push_function([resource_manager, shadow_buffer]()
+        {
+            resource_manager->destroy_buffer(shadow_buffer);
+        });
+        atmosphere_writer.write_buffer(3, shadow_buffer.buffer, sizeof(CloudShadowData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
         atmosphere_writer.update_set(device_manager->device(), atmosphere_set);
     }
 
@@ -418,7 +388,7 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
             const WorldVec3 cam_world = ctx_local->scene->getMainCamera().position_world;
             for (const PlanetSystem::PlanetBody &body : planets->bodies())
             {
-                if (!body.visible || body.radius_m <= 0.0)
+                if (!body.in_view() || body.radius_m <= 0.0)
                 {
                     continue;
                 }
@@ -433,7 +403,7 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
                     continue;
                 }
 
-                const WorldVec3 delta_world = cam_world - body.center_world;
+                const WorldVec3 delta_world = cam_world - body.center_world();
                 const double dist2 = glm::dot(delta_world, delta_world);
                 if (!picked || dist2 < best_dist2)
                 {
@@ -444,7 +414,7 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
 
             if (picked)
             {
-                atmosphere_center_local = world_to_local(picked->center_world, ctx_local->scene->get_world_origin());
+                atmosphere_center_local = world_to_local(picked->center_world(), ctx_local->scene->get_world_origin());
                 atmosphere_planet_radius = static_cast<float>(picked->radius_m);
             }
         }
@@ -455,13 +425,13 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
     const float atmosphere_radius = (ctx_local->enableAtmosphere && atmosphere_planet_radius > 0.0f && atmosphere_height > 0.0f)
         ? (atmosphere_planet_radius + atmosphere_height)
         : 0.0f;
-    const glm::vec3 beta_rayleigh = (ctx_local->enableAtmosphere && vec3_finite(atmosphere.rayleighScattering))
+    const glm::vec3 beta_rayleigh = (ctx_local->enableAtmosphere && MathUtil::finite(atmosphere.rayleighScattering))
         ? glm::max(atmosphere.rayleighScattering, glm::vec3(0.0f))
         : glm::vec3(0.0f);
-    const glm::vec3 beta_mie = (ctx_local->enableAtmosphere && vec3_finite(atmosphere.mieScattering))
+    const glm::vec3 beta_mie = (ctx_local->enableAtmosphere && MathUtil::finite(atmosphere.mieScattering))
         ? glm::max(atmosphere.mieScattering, glm::vec3(0.0f))
         : glm::vec3(0.0f);
-    const glm::vec3 absorption_color = vec3_finite(atmosphere.absorptionColor)
+    const glm::vec3 absorption_color = MathUtil::finite(atmosphere.absorptionColor)
         ? glm::clamp(atmosphere.absorptionColor, glm::vec3(0.0f), glm::vec3(1.0f))
         : glm::vec3(1.0f);
     const glm::vec3 beta_absorption = absorption_color *
@@ -479,8 +449,9 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &global_descriptor, 0, nullptr);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1, &atmosphere_set, 0, nullptr);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, 1, &ibl_set, 0, nullptr);
 
+    VkDescriptorSet bathymetry_set = VK_NULL_HANDLE;
+    uint32_t last_bathymetry = TextureCache::InvalidHandle;
     VkDescriptorSet last_material_set = VK_NULL_HANDLE;
     VkBuffer last_index_buffer = VK_NULL_HANDLE;
 
@@ -491,6 +462,23 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
             surface.indexBuffer == VK_NULL_HANDLE || surface.vertexBufferAddress == 0)
         {
             continue;
+        }
+
+        // PlanetSystem emits patches grouped by body.
+        if (bathymetry_set == VK_NULL_HANDLE || last_bathymetry != draw.bathymetry_handle)
+        {
+            last_bathymetry = draw.bathymetry_handle;
+            VkImageView depth_view = ctx_local->textures ? ctx_local->textures->imageView(last_bathymetry) : VK_NULL_HANDLE;
+            if (depth_view == VK_NULL_HANDLE)
+            {
+                depth_view = ctx_local->getAssets()->fallbackWhiteView();
+            }
+            bathymetry_set = ctx_local->currentFrame->_frameDescriptors.allocate(device_manager->device(), _bathymetrySetLayout);
+            DescriptorWriter writer;
+            writer.write_image(0, depth_view, ctx_local->getSamplers()->linearRepeatClampEdge(),
+                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            writer.update_set(device_manager->device(), bathymetry_set);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, 1, &bathymetry_set, 0, nullptr);
         }
 
         if (surface.material->materialSet != last_material_set)
@@ -506,7 +494,7 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
                                     nullptr);
             if (ctx_local->textures)
             {
-                ctx_local->textures->markSetUsed(last_material_set, ctx_local->frameIndex);
+                ctx_local->textures->markMaterialUsed(*surface.material, ctx_local->frameIndex);
             }
         }
 
@@ -519,10 +507,6 @@ void OceanPass::draw_ocean(VkCommandBuffer cmd,
         OceanPushConstants push{};
         push.world_matrix = surface.transform;
         push.body_center_radius = glm::vec4(draw.body_center_local, draw.sea_level_radius);
-        push.shell_params = glm::vec4(draw.shell_offset,
-                                      atmosphere_radius > atmosphere_planet_radius ? 1.0f : 0.0f,
-                                      0.0f,
-                                      0.0f);
         push.atmosphere_center_radius = glm::vec4(atmosphere_center_local, atmosphere_planet_radius);
         push.atmosphere_params = glm::vec4(atmosphere_radius,
                                            std::max(1.0f, atmosphere.rayleighScaleHeightM),
@@ -552,14 +536,6 @@ void OceanPass::cleanup()
 {
     if (_context && _context->getResources())
     {
-        if (_fallbackIbl2D.image)
-        {
-            _context->getResources()->destroy_image(_fallbackIbl2D);
-        }
-        if (_fallbackBrdf2D.image)
-        {
-            _context->getResources()->destroy_image(_fallbackBrdf2D);
-        }
         if (_fallbackTransmittanceLut.image)
         {
             _context->getResources()->destroy_image(_fallbackTransmittanceLut);
@@ -578,6 +554,11 @@ void OceanPass::cleanup()
         {
             vkDestroyDescriptorSetLayout(device, _atmosphereSetLayout, nullptr);
             _atmosphereSetLayout = VK_NULL_HANDLE;
+        }
+        if (_bathymetrySetLayout != VK_NULL_HANDLE)
+        {
+            vkDestroyDescriptorSetLayout(device, _bathymetrySetLayout, nullptr);
+            _bathymetrySetLayout = VK_NULL_HANDLE;
         }
     }
 

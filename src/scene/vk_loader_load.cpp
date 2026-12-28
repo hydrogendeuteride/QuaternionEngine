@@ -251,7 +251,7 @@ void initialize_material_descriptor_pool(VulkanEngine *engine,
                                          const fastgltf::Asset &gltf,
                                          std::string_view file_path)
 {
-    const uint32_t material_set_capacity = std::max<uint32_t>(1u, static_cast<uint32_t>(gltf.materials.size()));
+    const uint32_t material_set_capacity = 2u * std::max<uint32_t>(1u, static_cast<uint32_t>(gltf.materials.size()));
 
     Logger::info("[GLTF] loadGltf: materials={} meshes={} images={} samplers={} (creating descriptor pool with {} sets)",
                  gltf.materials.size(),
@@ -342,7 +342,11 @@ bool load_materials(VulkanEngine *engine,
 
         std::shared_ptr<GLTFMaterial> new_mat = std::make_shared<GLTFMaterial>();
         materials.push_back(new_mat);
-        file.materials[mat.name.c_str()] = new_mat;
+        // glTF names are optional and may repeat. Keep every watched material alive.
+        std::string key(mat.name.c_str());
+        for (uint32_t suffix = 2; file.materials.contains(key); ++suffix)
+            key = fmt::format("{}#{}", mat.name.c_str(), suffix);
+        file.materials.emplace(std::move(key), new_mat);
         new_mat->constants_index = static_cast<uint32_t>(data_index);
 
         GLTFMetallic_Roughness::MaterialConstants constants{};
@@ -498,7 +502,7 @@ bool load_materials(VulkanEngine *engine,
             if (color_handle != TextureCache::InvalidHandle)
             {
                 cache->watchBinding(color_handle,
-                                    new_mat->data.materialSet,
+                                    new_mat->data,
                                     1u,
                                     material_resources.colorSampler,
                                     engine->_whiteImage.imageView);
@@ -506,7 +510,7 @@ bool load_materials(VulkanEngine *engine,
             if (metal_rough_handle != TextureCache::InvalidHandle)
             {
                 cache->watchBinding(metal_rough_handle,
-                                    new_mat->data.materialSet,
+                                    new_mat->data,
                                     2u,
                                     material_resources.metalRoughSampler,
                                     engine->_whiteImage.imageView);
@@ -514,7 +518,7 @@ bool load_materials(VulkanEngine *engine,
             if (normal_handle != TextureCache::InvalidHandle)
             {
                 cache->watchBinding(normal_handle,
-                                    new_mat->data.materialSet,
+                                    new_mat->data,
                                     3u,
                                     material_resources.normalSampler,
                                     engine->_flatNormalImage.imageView);
@@ -522,7 +526,7 @@ bool load_materials(VulkanEngine *engine,
             if (occlusion_handle != TextureCache::InvalidHandle)
             {
                 cache->watchBinding(occlusion_handle,
-                                    new_mat->data.materialSet,
+                                    new_mat->data,
                                     4u,
                                     material_resources.occlusionSampler,
                                     engine->_whiteImage.imageView);
@@ -530,7 +534,7 @@ bool load_materials(VulkanEngine *engine,
             if (emissive_handle != TextureCache::InvalidHandle)
             {
                 cache->watchBinding(emissive_handle,
-                                    new_mat->data.materialSet,
+                                    new_mat->data,
                                     5u,
                                     material_resources.emissiveSampler,
                                     engine->_blackImage.imageView);

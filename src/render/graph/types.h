@@ -63,6 +63,7 @@ struct RGImportedImageDesc
 	VkImageView imageView = VK_NULL_HANDLE;
 	VkFormat format = VK_FORMAT_UNDEFINED;
 	VkExtent2D extent{0, 0};
+	uint32_t depth = 1;
 	VkImageLayout currentLayout = VK_IMAGE_LAYOUT_UNDEFINED; // layout at graph begin
 	// Optional: last known access state at graph begin. If left as NONE/0 and
 	// currentLayout is not UNDEFINED, the graph conservatively assumes an
@@ -85,6 +86,7 @@ struct RGImageDesc
 	std::string name;
 	VkFormat format = VK_FORMAT_UNDEFINED;
 	VkExtent2D extent{0, 0};
+	uint32_t depth = 1;
 	VkImageUsageFlags usage = 0; // creation usage mask; graph sets layouts per-pass
 };
 

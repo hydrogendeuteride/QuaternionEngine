@@ -139,6 +139,38 @@ namespace
             return {};
         }
     }
+    using TextureChannels = TextureCache::TextureKey::ChannelsHint;
+
+    static TextureCache::TextureHandle request_material_texture(const AssetManager &assets,
+                                                                TextureCache &cache,
+                                                                std::string_view path,
+                                                                std::string_view key_prefix,
+                                                                bool srgb,
+                                                                VkSampler sampler,
+                                                                TextureChannels channels = TextureChannels::Auto)
+    {
+        if (path.empty()) return TextureCache::InvalidHandle;
+
+        TextureCache::TextureKey key{};
+        key.kind = TextureCache::TextureKey::SourceKind::FilePath;
+        key.path = assets.assetPath(path);
+        key.srgb = srgb;
+        key.mipmapped = true;
+        key.channels = channels;
+        const std::string id = std::string(key_prefix) + key.path + (srgb ? "#sRGB" : "#UNORM");
+        key.hash = texcache::fnv1a64(id);
+        return cache.request(key, sampler);
+    }
+
+    static std::string_view blackbody_noise_path(const AssetManager::BlackbodySettings &settings)
+    {
+        if (settings.intensity > 0.0f && settings.tempMaxK > settings.tempMinK)
+        {
+            return settings.noisePath;
+        }
+        return {};
+    }
+
     static void clamp_blackbody_settings(AssetManager::BlackbodySettings &s)
     {
         s.intensity = std::max(s.intensity, 0.0f);
@@ -165,12 +197,6 @@ namespace
         }
     }
 } // namespace
-
-void AssetManager::init(VulkanEngine *engine)
-{
-    _engine = engine;
-    _locator.init();
-}
 
 void AssetManager::cleanup()
 {
@@ -203,7 +229,7 @@ void AssetManager::cleanup()
             }
             if (_engine->_textureCache && kv.second.material)
             {
-                _engine->_textureCache->unwatchSet(kv.second.material->data.materialSet);
+                _engine->_textureCache->unwatch(kv.second.material->data);
             }
         }
         for (auto &kv: _blackbodyMaterials)
@@ -214,34 +240,24 @@ void AssetManager::cleanup()
             }
             if (_engine->_textureCache && kv.second.material)
             {
-                _engine->_textureCache->unwatchSet(kv.second.material->data.materialSet);
+                _engine->_textureCache->unwatch(kv.second.material->data);
             }
         }
     }
     _meshCache.clear();
     _meshMaterialBuffers.clear();
     _meshOwnedImages.clear();
+    for (auto &kv: _meshWatchedMaterials)
+    {
+        if (_engine && _engine->_textureCache && kv.second) _engine->_textureCache->unwatch(kv.second->data);
+    }
+    _meshWatchedMaterials.clear();
     _meshVfxMaterials.clear();
     _blackbodyMaterials.clear();
     {
         std::lock_guard<std::mutex> lock(_gltfMutex);
         _gltfCacheByPath.clear();
     }
-}
-
-std::string AssetManager::shaderPath(std::string_view name) const
-{
-    return _locator.shaderPath(name);
-}
-
-std::string AssetManager::assetPath(std::string_view name) const
-{
-    return _locator.assetPath(name);
-}
-
-std::string AssetManager::modelPath(std::string_view name) const
-{
-    return _locator.modelPath(name);
 }
 
 std::optional<std::shared_ptr<LoadedGLTF> > AssetManager::loadGLTF(std::string_view nameOrPath)
@@ -481,7 +497,7 @@ std::shared_ptr<MeshAsset> AssetManager::createMesh(const MeshCreateInfo &info)
         AllocatedBuffer matBuffer = createMaterialBufferWithConstants(constants);
 
         GLTFMetallic_Roughness::MaterialResources res{};
-        res.colorImage = _engine->_errorCheckerboardImage;
+        res.colorImage = opt.albedoPath.empty() ? _engine->_whiteImage : _engine->_errorCheckerboardImage;
         res.colorSampler = _engine->_samplerManager->defaultLinear();
         res.metalRoughImage = _engine->_whiteImage;
         res.metalRoughSampler = _engine->_samplerManager->defaultLinear();
@@ -523,7 +539,7 @@ std::shared_ptr<MeshAsset> AssetManager::createMesh(const MeshCreateInfo &info)
                 {
                     VkSampler samp = _engine->_samplerManager->defaultLinear();
                     auto handle = cache->request(key, samp);
-                    cache->watchBinding(handle, mat->data.materialSet, 1u, samp, _engine->_errorCheckerboardImage.imageView);
+                    cache->watchBinding(handle, mat->data, 1u, samp, _engine->_errorCheckerboardImage.imageView);
                 }
             }
             if (!opt.metalRoughPath.empty())
@@ -533,7 +549,7 @@ std::shared_ptr<MeshAsset> AssetManager::createMesh(const MeshCreateInfo &info)
                 {
                     VkSampler samp = _engine->_samplerManager->defaultLinear();
                     auto handle = cache->request(key, samp);
-                    cache->watchBinding(handle, mat->data.materialSet, 2u, samp, _engine->_whiteImage.imageView);
+                    cache->watchBinding(handle, mat->data, 2u, samp, _engine->_whiteImage.imageView);
                 }
             }
             if (!opt.normalPath.empty())
@@ -543,7 +559,7 @@ std::shared_ptr<MeshAsset> AssetManager::createMesh(const MeshCreateInfo &info)
                 {
                     VkSampler samp = _engine->_samplerManager->defaultLinear();
                     auto handle = cache->request(key, samp);
-                    cache->watchBinding(handle, mat->data.materialSet, 3u, samp, _engine->_flatNormalImage.imageView);
+                    cache->watchBinding(handle, mat->data, 3u, samp, _engine->_flatNormalImage.imageView);
                 }
             }
             if (!opt.occlusionPath.empty())
@@ -554,7 +570,7 @@ std::shared_ptr<MeshAsset> AssetManager::createMesh(const MeshCreateInfo &info)
                 {
                     VkSampler samp = _engine->_samplerManager->defaultLinear();
                     auto handle = cache->request(key, samp);
-                    cache->watchBinding(handle, mat->data.materialSet, 4u, samp, _engine->_whiteImage.imageView);
+                    cache->watchBinding(handle, mat->data, 4u, samp, _engine->_whiteImage.imageView);
                 }
             }
             if (!opt.emissivePath.empty())
@@ -564,17 +580,19 @@ std::shared_ptr<MeshAsset> AssetManager::createMesh(const MeshCreateInfo &info)
                 {
                     VkSampler samp = _engine->_samplerManager->defaultLinear();
                     auto handle = cache->request(key, samp);
-                    cache->watchBinding(handle, mat->data.materialSet, 5u, samp, _engine->_blackImage.imageView);
+                    cache->watchBinding(handle, mat->data, 5u, samp, _engine->_blackImage.imageView);
                 }
             }
         }
 
         mesh = createMesh(info.name, vertsSpan, indsSpan, mat);
         _meshMaterialBuffers.emplace(info.name, matBuffer);
+        _meshWatchedMaterials[info.name] = mat;
     }
 
     if (!mesh)
     {
+        unwatchMeshMaterial(info.name);
         return {};
     }
 
@@ -950,34 +968,29 @@ bool AssetManager::createOrUpdateMeshVfxMaterial(const std::string &name, const 
     constants.extra[7] = glm::vec4(clamped.coreColor, clamped.gradientStart);
     constants.extra[8] = glm::vec4(clamped.edgeColor, clamped.gradientEnd);
 
-    auto patch_texture_watches = [&](const std::shared_ptr<GLTFMaterial> &materialPtr) {
-        if (!_engine->_textureCache || !materialPtr)
-        {
-            return;
-        }
-        _engine->_textureCache->unwatchSet(materialPtr->data.materialSet);
+    auto update_bindings = [&](MaterialInstance &material, const MeshVfxMaterialSettings &previous) {
+        auto *cache = _engine->_textureCache.get();
+        if (!cache || material.materialSet == VK_NULL_HANDLE) return;
 
-        auto watchVfxBinding = [&](const std::string &path, bool srgb, uint32_t binding, VkImageView fallback) {
-            if (path.empty()) return;
-            TextureCache::TextureKey key{};
-            key.kind = TextureCache::TextureKey::SourceKind::FilePath;
-            key.path = assetPath(path);
-            key.srgb = srgb;
-            key.mipmapped = true;
-            std::string id = std::string("VFX:") + key.path + (key.srgb ? "#sRGB" : "#UNORM");
-            key.hash = texcache::fnv1a64(id);
-            VkSampler sampler = _engine->_samplerManager->defaultLinear();
-            auto handle = _engine->_textureCache->request(key, sampler);
-            _engine->_textureCache->watchBinding(handle,
-                                                 materialPtr->data.materialSet,
-                                                 binding,
-                                                 sampler,
-                                                 fallback);
+        const VkSampler sampler = _engine->_samplerManager->defaultLinear();
+        auto replace_binding = [&](std::string MeshVfxMaterialSettings::*path_member,
+                                   bool MeshVfxMaterialSettings::*srgb_member,
+                                   uint32_t binding,
+                                   VkImageView fallback) {
+            const auto &path = clamped.*path_member;
+            const bool srgb = clamped.*srgb_member;
+            if (path == previous.*path_member && (path.empty() || srgb == previous.*srgb_member)) return;
+
+            const auto handle = request_material_texture(*this, *cache, path, "VFX:", srgb, sampler);
+            cache->watchBindingReplace(handle, material, binding, sampler, fallback);
         };
 
-        watchVfxBinding(clamped.albedoPath, clamped.albedoSRGB, 1u, _engine->_whiteImage.imageView);
-        watchVfxBinding(clamped.noise1Path, clamped.noise1SRGB, 2u, _engine->_whiteImage.imageView);
-        watchVfxBinding(clamped.noise2Path, clamped.noise2SRGB, 3u, _engine->_flatNormalImage.imageView);
+        replace_binding(&MeshVfxMaterialSettings::albedoPath, &MeshVfxMaterialSettings::albedoSRGB,
+                        1u, _engine->_whiteImage.imageView);
+        replace_binding(&MeshVfxMaterialSettings::noise1Path, &MeshVfxMaterialSettings::noise1SRGB,
+                        2u, _engine->_whiteImage.imageView);
+        replace_binding(&MeshVfxMaterialSettings::noise2Path, &MeshVfxMaterialSettings::noise2SRGB,
+                        3u, _engine->_flatNormalImage.imageView);
     };
 
     auto it = _meshVfxMaterials.find(name);
@@ -1002,8 +1015,8 @@ bool AssetManager::createOrUpdateMeshVfxMaterial(const std::string &name, const 
                            0,
                            sizeof(GLTFMetallic_Roughness::MaterialConstants));
 
+        update_bindings(rec.material->data, rec.settings);
         rec.settings = clamped;
-        patch_texture_watches(rec.material);
         return true;
     }
 
@@ -1037,7 +1050,7 @@ bool AssetManager::createOrUpdateMeshVfxMaterial(const std::string &name, const 
     rec.material = mat;
     rec.constantsBuffer = constantsBuffer;
     _meshVfxMaterials.emplace(name, std::move(rec));
-    patch_texture_watches(mat);
+    update_bindings(mat->data, {});
     return true;
 }
 
@@ -1055,7 +1068,7 @@ bool AssetManager::removeMeshVfxMaterial(const std::string &name)
     }
     if (_engine && _engine->_textureCache && it->second.material)
     {
-        _engine->_textureCache->unwatchSet(it->second.material->data.materialSet);
+        _engine->_textureCache->unwatch(it->second.material->data);
     }
     if (_engine && _engine->_resourceManager && it->second.constantsBuffer.buffer != VK_NULL_HANDLE)
     {
@@ -1104,10 +1117,8 @@ bool AssetManager::createOrUpdateBlackbodyMaterial(const std::string &name, cons
     clamped.occlusionStrength = std::clamp(clamped.occlusionStrength, 0.0f, 1.0f);
     clamp_blackbody_settings(clamped.blackbody);
 
-    const bool bb_enabled =
-        (!clamped.blackbody.noisePath.empty()) &&
-        (clamped.blackbody.intensity > 0.0f) &&
-        (clamped.blackbody.tempMaxK > clamped.blackbody.tempMinK);
+    const std::string_view noise_path = blackbody_noise_path(clamped.blackbody);
+    const bool bb_enabled = !noise_path.empty();
 
     GLTFMetallic_Roughness::MaterialConstants constants{};
     constants.colorFactors = clamped.colorFactor;
@@ -1139,75 +1150,38 @@ bool AssetManager::createOrUpdateBlackbodyMaterial(const std::string &name, cons
                                     0.0f,
                                     0.0f);
 
-    auto patch_texture_watches = [&](const std::shared_ptr<GLTFMaterial> &materialPtr) {
-        if (!_engine->_textureCache || !materialPtr)
-        {
-            return;
-        }
+    const AllocatedImage &albedo_fallback = clamped.albedoPath.empty() ? _engine->_whiteImage : _engine->_errorCheckerboardImage;
+    auto update_bindings = [&](MaterialInstance &material, const BlackbodyMaterialSettings &previous) {
+        auto *cache = _engine->_textureCache.get();
+        if (!cache || material.materialSet == VK_NULL_HANDLE) return;
 
-        VkDescriptorSet set = materialPtr->data.materialSet;
-        if (set == VK_NULL_HANDLE)
-        {
-            return;
-        }
+        const VkSampler sampler = _engine->_samplerManager->defaultLinear();
+        auto replace_binding = [&](std::string BlackbodyMaterialSettings::*path_member,
+                                   bool BlackbodyMaterialSettings::*srgb_member,
+                                   uint32_t binding,
+                                   VkImageView fallback,
+                                   TextureChannels channels = TextureChannels::Auto) {
+            const auto &path = clamped.*path_member;
+            const bool srgb = clamped.*srgb_member;
+            if (path == previous.*path_member && (path.empty() || srgb == previous.*srgb_member)) return;
 
-        _engine->_textureCache->unwatchSet(set);
-
-        auto watchBindingPath = [&](const std::string &path,
-                                    bool srgb,
-                                    uint32_t binding,
-                                    VkImageView fallback,
-                                    TextureCache::TextureKey::ChannelsHint channels = TextureCache::TextureKey::ChannelsHint::Auto)
-        {
-            if (path.empty()) return;
-
-            TextureCache::TextureKey key{};
-            key.kind = TextureCache::TextureKey::SourceKind::FilePath;
-            key.path = assetPath(path);
-            key.srgb = srgb;
-            key.mipmapped = true;
-            key.channels = channels;
-
-            std::string id = std::string("BB:") + key.path + (key.srgb ? "#sRGB" : "#UNORM");
-            key.hash = texcache::fnv1a64(id);
-
-            VkSampler sampler = _engine->_samplerManager->defaultLinear();
-            auto handle = _engine->_textureCache->request(key, sampler);
-            _engine->_textureCache->watchBinding(handle, set, binding, sampler, fallback);
+            const auto handle = request_material_texture(*this, *cache, path, "BB:", srgb, sampler, channels);
+            cache->watchBindingReplace(handle, material, binding, sampler, fallback);
         };
 
-        const bool wantAlbedo = !clamped.albedoPath.empty();
-        const VkImageView albedoFallback = wantAlbedo ? _engine->_errorCheckerboardImage.imageView : _engine->_whiteImage.imageView;
-        watchBindingPath(clamped.albedoPath, clamped.albedoSRGB, 1u, albedoFallback);
+        replace_binding(&BlackbodyMaterialSettings::albedoPath, &BlackbodyMaterialSettings::albedoSRGB,
+                        1u, albedo_fallback.imageView);
+        replace_binding(&BlackbodyMaterialSettings::metalRoughPath, &BlackbodyMaterialSettings::metalRoughSRGB,
+                        2u, _engine->_whiteImage.imageView);
+        replace_binding(&BlackbodyMaterialSettings::normalPath, &BlackbodyMaterialSettings::normalSRGB,
+                        3u, _engine->_flatNormalImage.imageView, TextureChannels::RG);
+        replace_binding(&BlackbodyMaterialSettings::occlusionPath, &BlackbodyMaterialSettings::occlusionSRGB,
+                        4u, _engine->_whiteImage.imageView, TextureChannels::R);
 
-        watchBindingPath(clamped.metalRoughPath, clamped.metalRoughSRGB, 2u, _engine->_whiteImage.imageView);
-
-        watchBindingPath(clamped.normalPath, clamped.normalSRGB, 3u, _engine->_flatNormalImage.imageView,
-                         TextureCache::TextureKey::ChannelsHint::RG);
-
-        watchBindingPath(clamped.occlusionPath, clamped.occlusionSRGB, 4u, _engine->_whiteImage.imageView,
-                         TextureCache::TextureKey::ChannelsHint::R);
-
-        VkSampler sampler = _engine->_samplerManager->defaultLinear();
-        if (bb_enabled)
+        if (noise_path != blackbody_noise_path(previous.blackbody))
         {
-            // Noise is always treated as linear.
-            TextureCache::TextureKey key{};
-            key.kind = TextureCache::TextureKey::SourceKind::FilePath;
-            key.path = assetPath(clamped.blackbody.noisePath);
-            key.srgb = false;
-            key.mipmapped = true;
-            std::string id = std::string("BB_NOISE:") + key.path + "#UNORM";
-            key.hash = texcache::fnv1a64(id);
-
-            auto handle = _engine->_textureCache->request(key, sampler);
-            _engine->_textureCache->watchBindingReplace(handle, set, 5u, sampler, _engine->_blackImage.imageView);
-        }
-        else
-        {
-            // Clear any existing watch and force emissiveTex to black.
-            _engine->_textureCache->watchBindingReplace(TextureCache::InvalidHandle, set, 5u, sampler,
-                                                       _engine->_blackImage.imageView);
+            const auto handle = request_material_texture(*this, *cache, noise_path, "BB_NOISE:", false, sampler);
+            cache->watchBindingReplace(handle, material, 5u, sampler, _engine->_blackImage.imageView);
         }
     };
 
@@ -1233,13 +1207,13 @@ bool AssetManager::createOrUpdateBlackbodyMaterial(const std::string &name, cons
                            0,
                            sizeof(GLTFMetallic_Roughness::MaterialConstants));
 
+        update_bindings(rec.material->data, rec.settings);
         rec.settings = clamped;
-        patch_texture_watches(rec.material);
         return true;
     }
 
     GLTFMetallic_Roughness::MaterialResources res{};
-    res.colorImage = clamped.albedoPath.empty() ? _engine->_whiteImage : _engine->_errorCheckerboardImage;
+    res.colorImage = albedo_fallback;
     res.colorSampler = _engine->_samplerManager->defaultLinear();
     res.metalRoughImage = _engine->_whiteImage;
     res.metalRoughSampler = _engine->_samplerManager->defaultLinear();
@@ -1268,7 +1242,7 @@ bool AssetManager::createOrUpdateBlackbodyMaterial(const std::string &name, cons
     rec.material = mat;
     rec.constantsBuffer = constantsBuffer;
     _blackbodyMaterials.emplace(name, std::move(rec));
-    patch_texture_watches(mat);
+    update_bindings(mat->data, {});
     return true;
 }
 
@@ -1286,7 +1260,7 @@ bool AssetManager::removeBlackbodyMaterial(const std::string &name)
     }
     if (_engine && _engine->_textureCache && it->second.material)
     {
-        _engine->_textureCache->unwatchSet(it->second.material->data.materialSet);
+        _engine->_textureCache->unwatch(it->second.material->data);
     }
     if (_engine && _engine->_resourceManager && it->second.constantsBuffer.buffer != VK_NULL_HANDLE)
     {
@@ -1382,7 +1356,7 @@ bool AssetManager::applyBlackbodyToGLTFMaterial(LoadedGLTF &scene,
         return true;
     }
 
-    VkDescriptorSet set = it->second->data.materialSet;
+    MaterialInstance &material = it->second->data;
     VkSampler sampler = _engine->_samplerManager->defaultLinear();
 
     if (bb_enabled)
@@ -1396,11 +1370,11 @@ bool AssetManager::applyBlackbodyToGLTFMaterial(LoadedGLTF &scene,
         key.hash = texcache::fnv1a64(id);
 
         auto handle = _engine->_textureCache->request(key, sampler);
-        _engine->_textureCache->watchBindingReplace(handle, set, 5u, sampler, _engine->_blackImage.imageView);
+        _engine->_textureCache->watchBindingReplace(handle, material, 5u, sampler, _engine->_blackImage.imageView);
     }
     else
     {
-        _engine->_textureCache->watchBindingReplace(TextureCache::InvalidHandle, set, 5u, sampler,
+        _engine->_textureCache->watchBindingReplace(TextureCache::InvalidHandle, material, 5u, sampler,
                                                    _engine->_blackImage.imageView);
     }
 
@@ -1433,10 +1407,34 @@ std::shared_ptr<MeshAsset> AssetManager::getMesh(const std::string &name) const
     return (it != _meshCache.end()) ? it->second : nullptr;
 }
 
+bool AssetManager::removeMaterialBuffer(const std::string &name, DeletionQueue *dq)
+{
+    auto it = _meshMaterialBuffers.find(name);
+    if (it == _meshMaterialBuffers.end() || !_engine || !_engine->_resourceManager) return false;
+    ResourceManager *rm = _engine->_resourceManager.get();
+    const AllocatedBuffer buffer = it->second;
+    _meshMaterialBuffers.erase(it);
+    if (dq) dq->push_function([rm, buffer]() { rm->destroy_buffer(buffer); });
+    else rm->destroy_buffer(buffer);
+    return true;
+}
+
+void AssetManager::unwatchMeshMaterial(const std::string &name)
+{
+    auto it = _meshWatchedMaterials.find(name);
+    if (it == _meshWatchedMaterials.end()) return;
+    if (_engine && _engine->_textureCache && it->second)
+    {
+        _engine->_textureCache->unwatch(it->second->data);
+    }
+    _meshWatchedMaterials.erase(it);
+}
+
 bool AssetManager::removeMesh(const std::string &name)
 {
     auto it = _meshCache.find(name);
     if (it == _meshCache.end()) return false;
+    unwatchMeshMaterial(name);
     if (_engine && _engine->_rayManager)
     {
         // Clean up BLAS cached for this mesh (if ray tracing is enabled)
@@ -1482,6 +1480,7 @@ bool AssetManager::removeMeshDeferred(const std::string &name, DeletionQueue &dq
 
     // Remove from cache immediately so callers won't retrieve a mesh we plan to destroy.
     _meshCache.erase(it);
+    unwatchMeshMaterial(name);
 
     if (_engine && _engine->_rayManager)
     {

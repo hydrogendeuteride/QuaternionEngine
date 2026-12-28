@@ -1,36 +1,51 @@
 #include "atmosphere/include/transmittance_lut.glsl"
+#include "atmosphere/include/diffuse_sky.glsl"
+#include "atmosphere/include/phase.glsl"
+#include "planet_shadow.glsl"
 
-const float RAYLEIGH_PHASE_SCALE = 3.0 / (16.0 * PI);
-const float MIE_PHASE_SCALE = 1.0 / (4.0 * PI);
-const float OCEAN_ATMOSPHERE_SCATTER_SCALE = 0.38;
-
-float phase_rayleigh(float cosTheta)
+float twilight_glow_transmission(vec3 viewDir, vec3 sunDir)
 {
-    return RAYLEIGH_PHASE_SCALE * (1.0 + cosTheta * cosTheta);
+    float sunCos = dot(viewDir, sunDir);
+    return 1.0 - pc.cloud_animation.w * smoothstep(0.75, 0.98, sunCos);
 }
 
-float phase_mie_hg(float cosTheta, float g)
+float phase_cloud_dual_lobe(float cosTheta, float gScale)
 {
-    float g2 = g * g;
-    float d = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
-    return MIE_PHASE_SCALE * (1.0 - g2) / (d * sqrt(d));
+    float pF = phase_mie_hg(cosTheta, CLOUD_PHASE_G * gScale);
+    float pB = phase_mie_hg(cosTheta, CLOUD_PHASE_G_BACK * gScale);
+    return mix(pF, pB, CLOUD_PHASE_LOBE_MIX);
 }
 
-float surface_atmosphere_scatter_scale()
+vec3 phase_cloud_octaves(float cosTheta)
 {
-    vec4 posSample = texture(posTex, inUV);
-    if (!gbuffer_pixel_is_ocean(posSample.w))
-    {
-        return 1.0;
-    }
-
-    float oceanMask = clamp(decode_planet_gbuffer_water_mask(posSample.w), 0.0, 1.0);
-    return mix(1.0, OCEAN_ATMOSPHERE_SCATTER_SCALE, oceanMask);
+    return vec3(phase_cloud_dual_lobe(cosTheta, CLOUD_MS_PHASE_G.x),
+                phase_cloud_dual_lobe(cosTheta, CLOUD_MS_PHASE_G.y),
+                phase_cloud_dual_lobe(cosTheta, CLOUD_MS_PHASE_G.z));
 }
 
 vec2 sun_optical_depth(float r, float muS, float planetRadius, float atmRadius)
 {
     return sample_transmittance_air_mass(transmittanceLut, r, muS, planetRadius, atmRadius);
+}
+
+// Other bodies and rings live in real space. Rays here are in the body's sphere space,
+// which only shrinks distances when mapped back, so the span stays conservative.
+vec3 real_sun_dir()
+{
+    return -sceneData.sunlightDirection.xyz;
+}
+
+uint eclipse_segment_mask(vec3 camLocal, vec3 rd, float tStart, float tEnd, vec3 center)
+{
+    float halfSpan = 0.5 * (tEnd - tStart);
+    vec3 midpoint = real_point(camLocal + rd * (tStart + halfSpan));
+    return planet_eclipse_mask(midpoint, halfSpan, center, real_sun_dir());
+}
+
+bool ring_shadow_segment(vec3 camLocal, vec3 rd, float tStart, float tEnd)
+{
+    return planet_ring_shadow_segment(real_point(camLocal + rd * tStart), real_point(camLocal + rd * tEnd),
+                                      real_sun_dir());
 }
 
 struct MarchParams
@@ -46,17 +61,23 @@ struct MarchParams
     vec3 betaM;
     vec3 betaA;
     vec3 sunDir;
+    uint eclipseMask;
+    bool ringShadow;
     float phaseR;
-    float phaseM;
-    float phaseC;
+    vec3 phaseM;
+    vec3 phaseC;
     float jitter;
     bool atmActive;
     bool cloudsActive;
     bool cloudFlipV;
     vec2 cloudWindHeading;
     vec2 cloudWindSC;
+    vec4 cloudEvolution;
+    float cloudExtinction;
     float cloudRTop;
     vec2 cloudOverlayRotSC;
+    vec3 cloudSunColor;
+    vec3 cloudAmbColor;
     vec3 rayDx;
     vec3 rayDy;
 };
@@ -69,11 +90,15 @@ struct MarchState
     vec3 scatterAtm;
     vec3 scatterCloudSun;
     vec3 scatterCloudAmb;
+    float cloudLightDepth;
+    float cloudLightWeight;
+    float cloudOpacityDepth;
+    float cloudOpacityWeight;
 };
 
 MarchState march_state_init()
 {
-    return MarchState(0.0, 0.0, 0.0, vec3(0.0), vec3(0.0), vec3(0.0));
+    return MarchState(0.0, 0.0, 0.0, vec3(0.0), vec3(0.0), vec3(0.0), 0.0, 0.0, 0.0, 0.0);
 }
 
 int compute_adaptive_cloud_steps(float segmentLen, float layerThickness, int maxSteps)
@@ -107,6 +132,63 @@ void integrate_optical_depth_segment(float t0, float t1, int steps, MarchParams 
     }
 }
 
+float integrate_cloud_light_depth(vec3 p,
+                                  vec3 radialDx,
+                                  vec3 radialDy,
+                                  MarchParams mp,
+                                  out float nearLightOd)
+{
+    nearLightOd = 0.0;
+    float tNear;
+    float tFar;
+    if (!ray_sphere_intersect(p, mp.sunDir, mp.center, mp.cloudRTop, tNear, tFar)) return 0.0;
+
+    float thicknessM = max(pc.cloud_layer.y, 1.0);
+    float pathLength = min(max(tFar, 0.0), thicknessM / 0.15);
+    if (pathLength <= 0.0) return 0.0;
+
+    float lightOd = 0.0;
+    float lightJitter = fract(mp.jitter + 0.61803398875);
+    for (int i = 0; i < CLOUD_LIGHT_STEPS; ++i)
+    {
+        float farStep = (1.0 - CLOUD_LIGHT_NEAR_SPLIT) / float(max(CLOUD_LIGHT_STEPS - 1, 1));
+        float stratumBegin = (i == 0)
+            ? 0.0
+            : CLOUD_LIGHT_NEAR_SPLIT + float(i - 1) * farStep;
+        float stratumEnd = (i == 0) ? CLOUD_LIGHT_NEAR_SPLIT : stratumBegin + farStep;
+        float stratumJitter = fract(lightJitter + float(i) * 0.38196601125);
+        float sampleFrac = mix(stratumBegin, stratumEnd, mix(0.15, 0.85, stratumJitter));
+        float sampleLength = (stratumEnd - stratumBegin) * pathLength;
+        vec3 lightP = p + mp.sunDir * (sampleFrac * pathLength);
+        vec3 radial = lightP - mp.center;
+        float r = length(radial);
+        if (r <= 0.0) continue;
+
+        vec3 dir = radial / r;
+        vec3 dirDx = differentiate_normalized(radial, radialDx);
+        vec3 dirDy = differentiate_normalized(radial, radialDy);
+        float height = max(r - mp.planetRadius, 0.0);
+        float heightDx = dot(dir, radialDx);
+        float heightDy = dot(dir, radialDy);
+        float sampleOd = cloud_density(dir,
+                                       dirDx,
+                                       dirDy,
+                                       height,
+                                       heightDx,
+                                       heightDy,
+                                       mp.cloudsActive,
+                                       mp.cloudFlipV,
+                                       mp.cloudOverlayRotSC,
+                                       mp.cloudWindHeading,
+                                       mp.cloudWindSC,
+                                       mp.cloudEvolution,
+                                       true) * sampleLength;
+        lightOd += sampleOd;
+        if (i == 0) nearLightOd = sampleOd;
+    }
+    return lightOd;
+}
+
 void integrate_segment(float t0, float t1, int steps, bool doCloud, MarchParams mp, inout MarchState s)
 {
     if (steps <= 0 || t1 <= t0) return;
@@ -128,6 +210,7 @@ void integrate_segment(float t0, float t1, int steps, bool doCloud, MarchParams 
         vec3 dir = (r > 0.0) ? (radial * invR) : vec3(0.0, 1.0, 0.0);
         float height = max(r - mp.planetRadius, 0.0);
 
+        vec3 tauBefore = betaRA * s.odR + mp.betaM * s.odM + vec3(mp.cloudExtinction * s.odC);
         float densR = 0.0;
         float densM = 0.0;
         if (mp.atmActive)
@@ -139,10 +222,12 @@ void integrate_segment(float t0, float t1, int steps, bool doCloud, MarchParams 
         }
 
         float densC = 0.0;
+        vec3 radialDx = vec3(0.0);
+        vec3 radialDy = vec3(0.0);
         if (doCloud)
         {
-            vec3 radialDx = mp.rayDx * ts;
-            vec3 radialDy = mp.rayDy * ts;
+            radialDx = mp.rayDx * ts;
+            radialDy = mp.rayDy * ts;
             vec3 dirDx = differentiate_normalized(radial, radialDx);
             vec3 dirDy = differentiate_normalized(radial, radialDy);
             float heightDx = dot(dir, radialDx);
@@ -157,19 +242,45 @@ void integrate_segment(float t0, float t1, int steps, bool doCloud, MarchParams 
                                   mp.cloudFlipV,
                                   mp.cloudOverlayRotSC,
                                   mp.cloudWindHeading,
-                                  mp.cloudWindSC);
+                                  mp.cloudWindSC,
+                                  mp.cloudEvolution,
+                                  false);
             if (densC > 0.0) s.odC += densC * dt;
         }
 
-        vec3 tauCam = betaRA * s.odR + mp.betaM * s.odM + vec3(CLOUD_BETA * s.odC);
+        vec3 tauCam = betaRA * s.odR + mp.betaM * s.odM + vec3(mp.cloudExtinction * s.odC);
         vec3 attenCam = exp(-tauCam);
+        float cloudSigma = mp.cloudExtinction * densC;
+        vec3 sigma = betaRA * densR + mp.betaM * densM + vec3(cloudSigma);
+        vec3 stepIntegral = exp(-tauBefore) * dt * integrate_step_transmittance(sigma * dt);
+        vec3 cloudIntegral = stepIntegral * cloudSigma;
+        vec3 cloudSunStep = vec3(0.0);
+        vec3 cloudAmbStep = vec3(0.0);
 
         float bSun = dot(radial, mp.sunDir);
         float muS = bSun * invR;
         float d2 = r * r - bSun * bSun;
         bool inShadow = (bSun < 0.0) && (d2 < planetRadius2);
 
-        if (!inShadow)
+        float sunVisibility = 1.0;
+        float ringVisibility = 1.0;
+        bool diffuseSky = mp.atmActive && pc.detached_haze.w > 0.0;
+        if ((!inShadow || diffuseSky) && mp.eclipseMask != 0u)
+        {
+            sunVisibility = max(sceneData.shadowTuning.x,
+                                planet_shadow_visibility(real_point(p), real_sun_dir(), mp.eclipseMask));
+        }
+        if ((!inShadow || diffuseSky) && mp.ringShadow)
+        {
+            ringVisibility = planet_ring_shadow_visibility(real_point(p), real_sun_dir());
+            sunVisibility *= ringVisibility;
+        }
+        if (diffuseSky)
+        {
+            s.scatterAtm += stepIntegral * sunVisibility * diffuse_sky_scattering(
+                muS, pc.detached_haze.w, densM, densR * mp.betaR + densM * mp.betaM);
+        }
+        if (!inShadow && sunVisibility > 0.0)
         {
             vec3 attenSun = vec3(1.0);
             if (mp.atmActive && mp.atmRadius > mp.planetRadius)
@@ -179,31 +290,45 @@ void integrate_segment(float t0, float t1, int steps, bool doCloud, MarchParams 
                 attenSun = exp(-(betaRA * odSun.x + mp.betaM * odSun.y));
             }
 
-            vec3 atten = attenCam * attenSun;
+            vec3 atten = stepIntegral * attenSun * sunVisibility;
             if (mp.atmActive)
             {
-                vec3 scatterCoeff = densR * mp.betaR * mp.phaseR + densM * mp.betaM * mp.phaseM;
-                s.scatterAtm += atten * scatterCoeff * dt;
+                vec3 rayleigh = densR * mp.betaR + detached_haze_scattering(height, pc.detached_haze.xyz) *
+                                     haze_latitude_weight(radial, pc.body_shape.xyz, pc.haze_band.xyz);
+                vec3 scatterCoeff = rayleigh * mp.phaseR + densM * mp.betaM * mp.phaseM;
+                s.scatterAtm += atten * scatterCoeff;
             }
             if (doCloud && densC > 0.0)
             {
-                float cloudMuS = max(muS, 0.0);
-                float pathToTop = max(mp.cloudRTop - r, 0.0) / max(cloudMuS, 0.15);
-                float cloudSunTrans = exp(-CLOUD_BETA * densC * pathToTop);
-                float powder = 1.0 - exp(-densC * 2.0);
-                float scatterBoost = mix(0.45, 1.0, powder);
-                s.scatterCloudSun += atten * cloudSunTrans * (densC * CLOUD_BETA * mp.phaseC) * dt *
-                                     scatterBoost * CLOUD_SCATTER_SCALE;
+                float nearLightOd;
+                float lightOd = integrate_cloud_light_depth(p, radialDx, radialDy, mp, nearLightOd);
+                float tauSun = mp.cloudExtinction * lightOd;
+                float localCore = smoothstep(0.05, 0.75, mp.cloudExtinction * nearLightOd);
+                vec3 msScatter = CLOUD_MS_SCATTER;
+                msScatter.x *= mix(1.0, CLOUD_LOCAL_SHADOW_MIN, localCore);
+                vec3 msShadow = exp(-tauSun * CLOUD_MS_EXTINCT);
+                float msPhase = dot(msScatter * msShadow, mp.phaseC);
+                float powder = mix(CLOUD_POWDER_MIN, 1.0, 1.0 - exp(-2.0 * tauSun));
+                cloudSunStep = atten * cloudSigma * msPhase * powder * CLOUD_SCATTER_SCALE;
+                s.scatterCloudSun += cloudSunStep;
             }
         }
 
         if (doCloud && densC > 0.0)
         {
-            float powder = 1.0 - exp(-densC * 1.25);
-            float scatterBoost = mix(0.25, 1.0, powder);
             float dayMask = smoothstep(-0.02, 0.12, muS);
             if (inShadow) dayMask = 0.0;
-            s.scatterCloudAmb += attenCam * (densC * CLOUD_BETA) * dt * scatterBoost * CLOUD_SCATTER_SCALE * dayMask;
+            // The sky above a ring shadow is shadowed too; keep some light from the lit sky around it.
+            dayMask *= mix(CLOUD_RING_SHADOW_AMBIENT, 1.0, ringVisibility);
+            cloudAmbStep = cloudIntegral * CLOUD_SCATTER_SCALE * dayMask;
+            s.scatterCloudAmb += cloudAmbStep;
+
+            float lightWeight = luminance(cloudSunStep * mp.cloudSunColor + cloudAmbStep * mp.cloudAmbColor);
+            float opacityWeight = luminance(cloudIntegral);
+            s.cloudLightDepth += ts * lightWeight;
+            s.cloudLightWeight += lightWeight;
+            s.cloudOpacityDepth += ts * opacityWeight;
+            s.cloudOpacityWeight += opacityWeight;
         }
 
         float transMax = max(attenCam.r, max(attenCam.g, attenCam.b));
@@ -286,7 +411,7 @@ vec3 render_atmosphere_monolithic(vec3 baseColor)
     vec3 betaA = absorptionColor * absorptionStrength;
 
     bool atmActive = wantAtmosphere && (atmRadius > planetRadius) && (atmIntensity > 0.0) &&
-                     any(greaterThan(betaR + betaM + betaA, vec3(0.0)));
+                     (pc.detached_haze.z > 0.0 || any(greaterThan(betaR + betaM + betaA, vec3(0.0))));
 
     float cloudBaseM = max(pc.cloud_layer.x, 0.0);
     float cloudThicknessM = max(pc.cloud_layer.y, 0.0);
@@ -302,8 +427,10 @@ vec3 render_atmosphere_monolithic(vec3 baseColor)
 
     if (!atmActive && !cloudsActive) return baseColor;
 
-    vec3 camLocal = inCamLocal;
-    vec3 rd = normalize(inWorldRay);
+    vec3 camLocal = sphere_point(inCamLocal);
+    vec3 rd = normalize(shape_to_sphere(inWorldRay));
+    vec3 sunDir = normalize(shape_to_sphere(real_sun_dir()));
+    atmIntensity *= twilight_glow_transmission(rd, sunDir);
     vec3 rdDx = dFdx(rd);
     vec3 rdDy = dFdy(rd);
     vec3 center = pc.planet_center_radius.xyz;
@@ -321,17 +448,17 @@ vec3 render_atmosphere_monolithic(vec3 baseColor)
     int viewSteps = clamp(pc.misc.x, 4, 64);
     float jitter = resolve_jitter_sample(inUV);
 
-    vec3 sunDir = -sceneData.sunlightDirection.xyz;
+    float solarScale = sunlight_irradiance_scale(center);
     vec3 sunCol = sceneData.sunlightColor.rgb * sceneData.sunlightColor.a;
     vec3 ambCol = sceneData.ambientColor.rgb;
-    vec3 cloudTint = max(pc.cloud_color.rgb, vec3(0.0));
+    vec3 cloudTint = max(pc.cloud_optics.rgb, vec3(0.0));
 
     float sunLuma = luminance(sunCol);
-    vec3 cloudSunCol = mix(sunCol, vec3(max(sunLuma, 1e-3)), CLOUD_SUN_WHITEN) * cloudTint;
+    vec3 cloudSunCol = mix(sunCol, vec3(max(sunLuma, 1e-3)), CLOUD_SUN_WHITEN) * cloudTint * solarScale;
 
     float ambLuma = luminance(ambCol);
     vec3 cloudAmbNeutral = vec3(max(ambLuma, CLOUD_AMBIENT_MIN_LUMA));
-    vec3 cloudAmbCol = mix(ambCol, cloudAmbNeutral, CLOUD_AMBIENT_WHITEN) * cloudTint;
+    vec3 cloudAmbCol = mix(ambCol, cloudAmbNeutral, CLOUD_AMBIENT_WHITEN) * cloudTint * solarScale;
 
     float cosTheta = dot(rd, sunDir);
 
@@ -347,17 +474,23 @@ vec3 render_atmosphere_monolithic(vec3 baseColor)
     mp.betaM = betaM_eff;
     mp.betaA = betaA_eff;
     mp.sunDir = sunDir;
+    mp.eclipseMask = eclipse_segment_mask(camLocal, rd, tStart, tEnd, center);
+    mp.ringShadow = ring_shadow_segment(camLocal, rd, tStart, tEnd);
     mp.phaseR = phase_rayleigh(cosTheta);
-    mp.phaseM = phase_mie_hg(cosTheta, mieG);
-    mp.phaseC = phase_mie_hg(cosTheta, CLOUD_PHASE_G);
+    mp.phaseM = phase_mie(cosTheta, mieG, pc.terrain_params.z);
+    mp.phaseC = phase_cloud_octaves(cosTheta);
     mp.jitter = jitter;
     mp.atmActive = atmActive;
     mp.cloudsActive = cloudsActive;
     mp.cloudFlipV = cloudFlipV;
     mp.cloudWindHeading = vec2(1.0, 0.0);
     mp.cloudWindSC = vec2(0.0, 1.0);
+    mp.cloudEvolution = cloudsActive ? resolve_cloud_evolution_offsets() : vec4(0.0);
+    mp.cloudExtinction = max(pc.cloud_optics.w, 1.0e-6);
     mp.cloudRTop = rTop;
     mp.cloudOverlayRotSC = cloudsActive ? pc.jitter_params.zw : vec2(0.0, 1.0);
+    mp.cloudSunColor = cloudSunCol;
+    mp.cloudAmbColor = cloudAmbCol * CLOUD_AMBIENT_SCALE;
     mp.rayDx = rdDx;
     mp.rayDy = rdDy;
 
@@ -435,9 +568,9 @@ vec3 render_atmosphere_monolithic(vec3 baseColor)
     }
 
     vec3 betaRA_eff = betaR_eff + betaA_eff;
-    vec3 transmittance = exp(-(betaRA_eff * state.odR + betaM_eff * state.odM + vec3(CLOUD_BETA * state.odC)));
+    vec3 transmittance = exp(-(betaRA_eff * state.odR + betaM_eff * state.odM + vec3(mp.cloudExtinction * state.odC)));
     vec3 outRgb = baseColor * transmittance;
-    if (atmActive) outRgb += state.scatterAtm * (sunCol * atmIntensity * surface_atmosphere_scatter_scale());
+    if (atmActive) outRgb += state.scatterAtm * (sunCol * (atmIntensity * solarScale));
     outRgb += state.scatterCloudSun * cloudSunCol;
     outRgb += state.scatterCloudAmb * (cloudAmbCol * CLOUD_AMBIENT_SCALE);
     return outRgb;

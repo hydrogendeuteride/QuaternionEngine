@@ -1,4 +1,5 @@
 #include "graph.h"
+#include "render/passes/post_pipeline.h"
 #include <core/context.h>
 #include <core/device/images.h>
 #include <core/util/initializers.h>
@@ -125,6 +126,7 @@ void RenderGraph::shutdown()
 		}
 		_impl->destroy_timestamp_pool(timing);
 	}
+	_impl->resources.shutdown();
 }
 
 RGImageHandle RenderGraph::import_image(const RGImportedImageDesc &desc)
@@ -224,6 +226,8 @@ void RenderGraph::set_pass_enabled(size_t i, bool e)
 bool RenderGraph::compile()
 {
 	if (!_impl->context) return false;
+
+    _impl->resources.trim_cache();
 
 	// --- Build dependency graph (topological sort) from declared reads/writes ---
 	const int n = static_cast<int>(_impl->passes.size());
@@ -538,12 +542,12 @@ bool RenderGraph::compile()
 		const RGImageRecord *rec = _impl->resources.get_image(RGImageHandle{static_cast<uint32_t>(i)});
 		if (!rec) continue;
 		imageStates[i].layout = rec->initialLayout;
-		if (rec->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) continue;
 
 		VkPipelineStageFlags2 st = rec->initialStage;
 		VkAccessFlags2 ac = rec->initialAccess;
-		if (st == VK_PIPELINE_STAGE_2_NONE && ac == 0)
+		if (rec->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED && st == VK_PIPELINE_STAGE_2_NONE && ac == 0)
 		{
+			if (rec->initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) continue;
 			st = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 			ac = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 		}
@@ -552,7 +556,7 @@ bool RenderGraph::compile()
 			imageStates[i].writeStage = st;
 			imageStates[i].writeAccess = ac;
 		}
-		else if (ac != 0)
+		else
 		{
 			imageStates[i].readStage = st;
 			imageStates[i].readAccess = ac;
@@ -686,7 +690,7 @@ bool RenderGraph::compile()
 			const bool layoutChange = prevLayout != desired.layout;
 			const bool desiredWrite = access_has_write(desired.access);
 			const bool prevHasWrite = state.writeAccess != 0;
-			const bool prevHasReads = state.readAccess != 0;
+			const bool prevHasReads = state.readStage != VK_PIPELINE_STAGE_2_NONE;
 
 			// Hazards requiring a barrier:
 			//  - Any layout change
@@ -1162,22 +1166,29 @@ void RenderGraph::execute(VkCommandBuffer cmd, uint32_t frame_slot)
 }
 
 // --- Import helpers ---
-void RenderGraph::add_present_chain(RGImageHandle sourceDraw,
-                                    RGImageHandle targetSwapchain,
-                                    std::function<void(RenderGraph &)> appendExtra)
+void RenderGraph::add_letterbox(RGImageHandle sourceDraw, RGImageHandle targetSwapchain,
+                                RGImageHandle overlay, bool capture)
 {
-	if (!sourceDraw.valid() || !targetSwapchain.valid()) return;
+    if (!sourceDraw || !targetSwapchain) return;
+
+    struct PresentPush
+    {
+        glm::vec4 rect;
+        float white, ui_white, peak;
+        int mode, has_overlay, encode_srgb;
+    };
 
 	add_pass(
-		"PresentLetterbox",
+        capture ? "CaptureLetterbox" : "PresentLetterbox",
 		RGPassType::Graphics,
-		[sourceDraw, targetSwapchain](RGPassBuilder &builder, EngineContext *) {
+        [sourceDraw, targetSwapchain, overlay](RGPassBuilder &builder, EngineContext *) {
 			builder.read(sourceDraw, RGImageUsage::SampledFragment);
+            if (overlay) builder.read(overlay, RGImageUsage::SampledFragment);
 			VkClearValue clear{};
 			clear.color = {{0.f, 0.f, 0.f, 1.f}};
 			builder.write_color(targetSwapchain, true, clear);
 		},
-		[sourceDraw, targetSwapchain](VkCommandBuffer cmd, const RGPassResources &res, EngineContext *ctx) {
+        [sourceDraw, targetSwapchain, overlay, capture](VkCommandBuffer cmd, const RGPassResources &res, EngineContext *ctx) {
 			if (!ctx || !ctx->currentFrame || !ctx->pipelines) return;
 
 			VkImageView srcView = res.image_view(sourceDraw);
@@ -1186,35 +1197,30 @@ void RenderGraph::add_present_chain(RGImageHandle sourceDraw,
 
 			VkPipeline pipeline = VK_NULL_HANDLE;
 			VkPipelineLayout layout = VK_NULL_HANDLE;
-			if (!ctx->pipelines->getGraphics("present_letterbox", pipeline, layout))
+            auto *swap = ctx->getSwapchain();
+            const VkFormat swapFmt = capture ? SwapchainManager::sdr_format : swap->swapchainImageFormat();
+            const std::string name = "present_letterbox." + std::to_string(swapFmt);
+            if (!ctx->pipelines->getGraphics(name, pipeline, layout))
 			{
 				GraphicsPipelineCreateInfo info{};
-				info.vertexShaderPath = ctx->getAssets()->shaderPath("fullscreen.vert.spv");
-				info.fragmentShaderPath = ctx->getAssets()->shaderPath("present_letterbox.frag.spv");
-				info.setLayouts = {ctx->getDescriptorLayouts()->singleImageLayout()};
+				info.vertexShaderPath = ctx->getAssets()->shaderPath("common/fullscreen.vert.spv");
+				info.fragmentShaderPath = ctx->getAssets()->shaderPath("post/present_letterbox.frag.spv");
+                info.setLayouts = {ctx->getDescriptorLayouts()->singleImageLayout(),
+                                   ctx->getDescriptorLayouts()->singleImageLayout()};
 
 				VkPushConstantRange pcr{};
 				pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 				pcr.offset = 0;
-				pcr.size = sizeof(glm::vec4);
+                pcr.size = sizeof(PresentPush);
 				info.pushConstants = {pcr};
 
-				VkFormat swapFmt = ctx->getSwapchain()->swapchainImageFormat();
-				info.configure = [swapFmt](PipelineBuilder &b) {
-					b.set_input_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-					b.set_polygon_mode(VK_POLYGON_MODE_FILL);
-					b.set_cull_mode(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE);
-					b.set_multisampling_none();
-					b.disable_depthtest();
-					b.disable_blending();
-					b.set_color_attachment_format(swapFmt);
-				};
+                info.configure = vkutil::fullscreen_config(swapFmt);
 
-				if (!ctx->pipelines->createGraphicsPipeline("present_letterbox", info))
+                if (!ctx->pipelines->createGraphicsPipeline(name, info))
 				{
 					return;
 				}
-				if (!ctx->pipelines->getGraphics("present_letterbox", pipeline, layout))
+                if (!ctx->pipelines->getGraphics(name, pipeline, layout))
 				{
 					return;
 				}
@@ -1222,15 +1228,20 @@ void RenderGraph::add_present_chain(RGImageHandle sourceDraw,
 
 			VkDevice device = ctx->getDevice()->device();
 			VkDescriptorSetLayout setLayout = ctx->getDescriptorLayouts()->singleImageLayout();
-			VkDescriptorSet set = ctx->currentFrame->_frameDescriptors.allocate(device, setLayout);
-			DescriptorWriter writer;
-			writer.write_image(0, srcView, ctx->getSamplers()->defaultLinear(),
-			                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-			writer.update_set(device, set);
+            const auto bindImage = [&](VkImageView view) {
+                VkDescriptorSet set = ctx->currentFrame->_frameDescriptors.allocate(device, setLayout);
+                DescriptorWriter writer;
+                writer.write_image(0, view, ctx->getSamplers()->defaultLinear(),
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                writer.update_set(device, set);
+                return set;
+            };
+            VkDescriptorSet scene = bindImage(srcView);
+            VkDescriptorSet sets[] = {scene, overlay ? bindImage(res.image_view(overlay)) : scene};
 
 			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, nullptr);
 
 			VkExtent2D srcSize = ctx->getDrawExtent();
 			VkExtent2D dstSize = ctx->getSwapchain()->swapchainExtent();
@@ -1241,8 +1252,13 @@ void RenderGraph::add_present_chain(RGImageHandle sourceDraw,
 			float sizeX = dstSize.width > 0 ? float(dstRect.extent.width) / float(dstSize.width) : 1.f;
 			float sizeY = dstSize.height > 0 ? float(dstRect.extent.height) / float(dstSize.height) : 1.f;
 
-			glm::vec4 pc{minX, minY, sizeX, sizeY};
-			vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(glm::vec4), &pc);
+            const auto &display = swap->display;
+            const float scale = swap->sc_rgb_scale();
+            const PresentPush pc{{minX, minY, sizeX, sizeY}, display.paper_white * scale,
+                                 display.ui_white * scale, display.peak * scale,
+                                 static_cast<int>(capture ? SwapchainManager::Output::SDR : swap->output()),
+                                 overlay.valid(), capture || swap->encode_srgb()};
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
 
 			VkViewport vp{0.f, 0.f, float(dstSize.width), float(dstSize.height), 0.f, 1.f};
 			VkRect2D sc{{0, 0}, dstSize};
@@ -1250,6 +1266,17 @@ void RenderGraph::add_present_chain(RGImageHandle sourceDraw,
 			vkCmdSetScissor(cmd, 0, 1, &sc);
 			vkCmdDraw(cmd, 3, 1, 0, 0);
 		});
+
+}
+
+void RenderGraph::add_present_chain(RGImageHandle sourceDraw,
+                                    RGImageHandle targetSwapchain,
+                                    std::function<void(RenderGraph &)> appendExtra,
+                                    RGImageHandle overlay)
+{
+	if (!sourceDraw.valid() || !targetSwapchain.valid()) return;
+
+    add_letterbox(sourceDraw, targetSwapchain, overlay, false);
 
 	if (appendExtra)
 	{
@@ -1266,19 +1293,25 @@ void RenderGraph::add_present_chain(RGImageHandle sourceDraw,
 		});
 }
 
+static RGImageHandle import_shared_target(RenderGraph &graph, const char *name, const AllocatedImage &image,
+                                          VkExtent2D extent)
+{
+    RGImportedImageDesc desc{};
+    desc.name = name;
+    desc.image = image.image;
+    desc.imageView = image.imageView;
+    desc.format = image.imageFormat;
+    desc.extent = extent;
+    // Discard the contents after the preceding frame's accesses complete.
+    desc.currentStage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    desc.currentAccess = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    return graph.import_image(desc);
+}
+
 RGImageHandle RenderGraph::import_draw_image()
 {
-	RGImportedImageDesc d{};
-	d.name = "drawImage";
-	d.image = _impl->context->getSwapchain()->drawImage().image;
-	d.imageView = _impl->context->getSwapchain()->drawImage().imageView;
-	d.format = _impl->context->getSwapchain()->drawImage().imageFormat;
-	d.extent = _impl->context->getDrawExtent();
-	// Treat layout as unknown at frame start to force an explicit barrier
-	// into the first declared usage (compute write / color attach). This
-	// avoids mismatches when the previous frame ended in a different layout.
-	d.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	return import_image(d);
+    return import_shared_target(*this, "drawImage", _impl->context->getSwapchain()->drawImage(),
+                                _impl->context->getDrawExtent());
 }
 
 namespace
@@ -1357,6 +1390,7 @@ void RenderGraph::debug_get_images(std::vector<RGDebugImageInfo> &out) const
 		info.imported = rec->imported;
 		info.format = rec->format;
 		info.extent = rec->extent;
+		info.depth = rec->depth;
 		info.creationUsage = rec->creationUsage;
 		info.firstUse = rec->firstUse;
 		info.lastUse = rec->lastUse;
@@ -1428,74 +1462,38 @@ void RenderGraph::debug_get_buffers(std::vector<RGDebugBufferInfo> &out) const
 
 RGImageHandle RenderGraph::import_depth_image()
 {
-	RGImportedImageDesc d{};
-	d.name = "depthImage";
-	d.image = _impl->context->getSwapchain()->depthImage().image;
-	d.imageView = _impl->context->getSwapchain()->depthImage().imageView;
-	d.format = _impl->context->getSwapchain()->depthImage().imageFormat;
-	d.extent = _impl->context->getDrawExtent();
-	d.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	return import_image(d);
+    return import_shared_target(*this, "depthImage", _impl->context->getSwapchain()->depthImage(),
+                                _impl->context->getDrawExtent());
 }
 
 RGImageHandle RenderGraph::import_gbuffer_position()
 {
-	RGImportedImageDesc d{};
-	d.name = "gBuffer.position";
-	d.image = _impl->context->getSwapchain()->gBufferPosition().image;
-	d.imageView = _impl->context->getSwapchain()->gBufferPosition().imageView;
-	d.format = _impl->context->getSwapchain()->gBufferPosition().imageFormat;
-	d.extent = _impl->context->getDrawExtent();
-	d.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	return import_image(d);
+    return import_shared_target(*this, "gBuffer.position", _impl->context->getSwapchain()->gBufferPosition(),
+                                _impl->context->getDrawExtent());
 }
 
 RGImageHandle RenderGraph::import_gbuffer_normal()
 {
-	RGImportedImageDesc d{};
-	d.name = "gBuffer.normal";
-	d.image = _impl->context->getSwapchain()->gBufferNormal().image;
-	d.imageView = _impl->context->getSwapchain()->gBufferNormal().imageView;
-	d.format = _impl->context->getSwapchain()->gBufferNormal().imageFormat;
-	d.extent = _impl->context->getDrawExtent();
-	d.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	return import_image(d);
+    return import_shared_target(*this, "gBuffer.normal", _impl->context->getSwapchain()->gBufferNormal(),
+                                _impl->context->getDrawExtent());
 }
 
 RGImageHandle RenderGraph::import_gbuffer_albedo()
 {
-	RGImportedImageDesc d{};
-	d.name = "gBuffer.albedo";
-	d.image = _impl->context->getSwapchain()->gBufferAlbedo().image;
-	d.imageView = _impl->context->getSwapchain()->gBufferAlbedo().imageView;
-	d.format = _impl->context->getSwapchain()->gBufferAlbedo().imageFormat;
-	d.extent = _impl->context->getDrawExtent();
-	d.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	return import_image(d);
+    return import_shared_target(*this, "gBuffer.albedo", _impl->context->getSwapchain()->gBufferAlbedo(),
+                                _impl->context->getDrawExtent());
 }
 
 RGImageHandle RenderGraph::import_gbuffer_extra()
 {
-	RGImportedImageDesc d{};
-	d.name = "gBuffer.extra";
-	d.image = _impl->context->getSwapchain()->gBufferExtra().image;
-	d.imageView = _impl->context->getSwapchain()->gBufferExtra().imageView;
-	d.format = _impl->context->getSwapchain()->gBufferExtra().imageFormat;
-	d.extent = _impl->context->getDrawExtent();
-	d.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	return import_image(d);
+    return import_shared_target(*this, "gBuffer.extra", _impl->context->getSwapchain()->gBufferExtra(),
+                                _impl->context->getDrawExtent());
 }
 
 RGImageHandle RenderGraph::import_id_buffer()
 {
-	RGImportedImageDesc d{};
-	d.name = "idBuffer.objectID";
-	d.image = _impl->context->getSwapchain()->idBuffer().image;
-	d.imageView = _impl->context->getSwapchain()->idBuffer().imageView;
-	d.format = _impl->context->getSwapchain()->idBuffer().imageFormat;
-	d.extent = _impl->context->getDrawExtent();
-	d.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	return import_image(d);
+    return import_shared_target(*this, "idBuffer.objectID", _impl->context->getSwapchain()->idBuffer(),
+                                _impl->context->getDrawExtent());
 }
 
 RGImageHandle RenderGraph::import_swapchain_image(uint32_t index)
@@ -1510,6 +1508,8 @@ RGImageHandle RenderGraph::import_swapchain_image(uint32_t index)
 	d.extent = _impl->context->getSwapchain()->swapchainExtent();
 	// Track actual layout across frames. After present, images are in PRESENT_SRC_KHR.
 	d.currentLayout = _impl->context->getSwapchain()->swapchain_image_layout(index);
+	d.currentStage = swapchain_acquire_stages;
+	d.currentAccess = VK_ACCESS_2_MEMORY_READ_BIT;
 	return import_image(d);
 }
 

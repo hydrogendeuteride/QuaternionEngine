@@ -1,13 +1,24 @@
 #pragma once
 
+#include "core/display.h"
+
+#include "scene/planet/planet_frame.h"
+#include "scene/planet/planet_haze.h"
+#include "scene/planet/planet_ring_profile.h"
+#include "scene/planet/planet_shape.h"
+#include "scene/planet/planet_optics.h"
+
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <optional>
 #include <functional>
 
 class VulkanEngine;
+
+class StellarPosition;
 
 namespace GameAPI
 {
@@ -41,8 +52,8 @@ struct TextureLoadParams
 // Shadow rendering mode
 enum class ShadowMode : uint32_t
 {
-    ClipmapOnly = 0,   // Raster shadow maps with PCF
-    ClipmapPlusRT = 1, // Shadow maps + ray-traced assist at low N.L angles
+    ClipmapOnly = 0,   // CSM raster shadow maps with PCF
+    ClipmapPlusRT = 1, // CSM + ray-traced assist at low N.L angles
     RTOnly = 2         // Pure ray-traced shadows (no shadow maps)
 };
 
@@ -115,15 +126,23 @@ struct PlanetSphere
 
     uint32_t sectors{48};
     uint32_t stacks{24};
+    bool distance_lod{false};
+    PlanetRingDesc rings{}; // Empty bands or zero normal disables rings.
+    PlanetShape shape{};    // Flattening and cloud-deck features; radius_m is equatorial.
+    PlanetOptics optics{};  // Planetshine and eclipse refraction.
+    glm::dvec3 spin_axis{0.0, 1.0, 0.0};
+    double spin_angle_rad{planet::k_default_spin_angle_rad};
 };
 
 // Procedural planet terrain (cube-sphere quadtree patches) parameters.
 struct PlanetTerrain
 {
+    bool stream_height{false};
     std::string name;
     glm::dvec3 center{0.0};
     double radius_m{1.0};
     bool visible{true};
+    bool distance_lod{false};
 
     glm::vec4 base_color{1.0f};
     float metallic{0.0f};
@@ -132,6 +151,9 @@ struct PlanetTerrain
     // Optional terrain texture root relative to assets/ (e.g. "planets/earth/albedo/L0").
     // Expected files: {px,nx,py,ny,pz,nz}.ktx2
     std::string albedo_dir;
+    // Optional low-res albedo kept resident for distance LOD (e.g. "planets/saturn/albedo/preview").
+    std::string albedo_preview_dir;
+    PlanetCloudDeck cloud_deck{};
 
     // Optional height map root relative to assets/ (e.g. "planets/earth/height/L0").
     // Expected files: {px,nx,py,ny,pz,nz}.ktx2 (BC4/R8, linear). If empty, no displacement.
@@ -162,6 +184,19 @@ struct PlanetTerrain
     std::string specular_dir;
     float specular_strength{1.0f};
     float specular_roughness{0.06f};
+    // Optional north-up equirectangular depth map, 0–255 m in the linear red channel.
+    std::string bathymetry_path;
+
+    // Procedural shading on slopes. Relief scale is the noise cell size in meters.
+    bool rock_detail{false};
+    float relief_scale_m{180.0f};
+    float relief_strength{0.0f};
+    float plain_roughness_strength{0.0f};
+    PlanetRingDesc rings{}; // Empty bands or zero normal disables rings.
+    PlanetShape shape{};    // Flattening and cloud-deck features; radius_m is equatorial.
+    PlanetOptics optics{};  // Planetshine and eclipse refraction.
+    glm::dvec3 spin_axis{0.0, 1.0, 0.0};
+    double spin_angle_rad{planet::k_default_spin_angle_rad};
 };
 
 struct PlanetInfo
@@ -190,6 +225,8 @@ struct AtmosphereSettings
     // Scattering coefficients (1/m). Earth-ish defaults.
     glm::vec3 rayleighScattering{5.802e-6f, 13.558e-6f, 33.1e-6f};
     glm::vec3 mieScattering{21.0e-6f};
+    PlanetHazeLayer detachedHaze{};
+    float diffuseSky{0.0f};
 
     // Colored absorption/extinction coefficient (1/m).
     // Final absorption used by the shader: betaA = absorptionColor * absorptionStrength.
@@ -198,9 +235,11 @@ struct AtmosphereSettings
 
     // Henyey-Greenstein phase g (forward scattering).
     float mieG{0.76f};
+    std::optional<float> mieBlueG;
 
     // Artistic controls.
     float intensity{1.0f};
+    float twilightGlowScale{1.0f};
     float sunDiskIntensity{1.0f};
 
     // Sun glare controls (applied by SunDiskPass; independent of atmosphere scattering).
@@ -228,31 +267,45 @@ struct AtmosphereSettings
 // Planet cloud layer settings (rendered by the Atmosphere pass).
 struct PlanetCloudSettings
 {
-    float baseHeightM{2000.0f};
-    float thicknessM{8000.0f};
+    bool bakedCloudDeck{false};
+    bool zonalBands{false};
+    float baseHeightM{1500.0f};
+    float thicknessM{10000.0f};
 
-    float densityScale{1.0f};
-    glm::vec3 color{1.0f, 1.0f, 1.0f};
-    float coverage{0.45f};
+    float densityScale{0.85f};
+    float extinction{1.8e-4f};
+    glm::vec3 color{0.96f, 0.98f, 1.0f};
+    float coverage{0.30f};
+    float typeBias{0.45f};      // Biases the type map toward stratus or towering clouds
 
     // Macro cloud/weather map wrapped over the sphere.
-    std::string overlayTexturePath{"planets/earth/cloud/earth_clouds_8k_bc4.ktx2"};
-    // Tileable noise reused for weather modulation and internal breakup.
+    std::string overlayTexturePath{"planets/earth/cloud/fair_clouds_8k_coverage_bc4.ktx2"};
+    // BC5 weather map: R = modulation, G = independent cloud type.
     std::string noiseTexturePath{"vfx/cloud_weather_perlin_512.ktx2"};
     // Optional GPU-ready 3D KTX2 noise for seam-free internal detail.
     std::string noiseTexture3DPath{"vfx/cloud_perlin_worley_64_r8.ktx2"};
     float overlayRotationRad{0.0f};
-    bool overlayFlipV{false};
+    bool overlayFlipV{true};
 
-    float noiseScale{1.5f};     // macro weather frequency
-    float detailScale{12.0f};   // internal pseudo-volume detail frequency
-    float noiseBlend{0.65f};    // weather-field influence from the noise texture
-    float detailErode{0.75f};   // height-aware internal erosion strength
+    float noiseScale{1.0f};     // macro weather frequency
+    float detailScale{12.0f};   // frequency multiplier; 12 maps to 480/120/40 km feature bands
+    float noiseBlend{0.35f};    // weather-field influence from the noise texture
+    float detailErode{0.60f};   // height-aware internal erosion strength
 
-    float windSpeed{0.0f};
-    float windAngleRad{0.0f};
+    float weatherEvolutionPeriodS{1800.0f};
+    float detailEvolutionPeriodS{480.0f};
 
-    int cloudSteps{32};
+    float windSpeed{12.0f};
+    float windAngleRad{glm::radians(25.0f)};
+
+    int cloudSteps{24}; // maximum; scaled by resolution and distance
+    // Cloud buffer resolution divisor: 1 = full, 2 = half, 4 = quarter.
+    int resolutionDiv{2};
+
+    bool shadowsEnabled = false;
+    float shadowStrength = 1.25f; // 1 = original attenuation; above 1 emphasizes shadows
+    float shadowExtentM = 131072.0f; // half extent of the local shadow map
+    int shadowSteps = 8;
 };
 
 // Planet quadtree (terrain LOD) settings
@@ -490,7 +543,8 @@ struct RocketPlumeSettings
 {
     bool enabled{false};
 
-    glm::mat4 worldToPlume{1.0f};
+    // Kept in double precision until the renderer applies the floating origin.
+    glm::dmat4 worldToPlume{1.0};
 
     float length{20.0f};
     float nozzleRadius{0.15f};
@@ -510,8 +564,14 @@ struct RocketPlumeSettings
     float noiseScale{1.8f};
     float noiseSpeed{1.2f};
 
+    float sheathStrength{0.35f};
+    float sheathRadius{0.78f};
+    float sheathWidth{0.12f};
+
     float shockStrength{0.0f};
     float shockFrequency{10.0f};
+    float shockWidth{0.08f};
+    float shockDecay{2.5f};
 
     float softAbsorption{0.0f};
 };
@@ -524,6 +584,10 @@ struct ParticleParams
 
     glm::vec3 emitterDirLocal{0.0f, 1.0f, 0.0f};
     float coneAngleDegrees{20.0f};
+
+    // Render-local displacement applied to live particles this frame;
+    // consumed once by the update pass, then cleared.
+    glm::vec3 motionDeltaLocal{0.0f};
 
     float minSpeed{2.0f};
     float maxSpeed{8.0f};
@@ -639,6 +703,49 @@ struct Stats
     int drawCallCount{0};
 };
 
+enum class WindowMode : int
+{
+    Windowed = 0,
+    FullscreenDesktop = 1,
+    FullscreenExclusive = 2
+};
+
+struct WindowSettings
+{
+    WindowMode mode{WindowMode::Windowed};
+    int display_index{0};
+    int x{100};
+    int y{100};
+    int width{1280};
+    int height{720};
+    uint32_t logical_width{1920};
+    uint32_t logical_height{1080};
+    float render_scale{1.0f};
+    render_output::Output output{render_output::Output::SDR};
+    render_output::Output active_output{render_output::Output::SDR}; // May fall back on this display.
+};
+
+struct DisplayInfo
+{
+    int index{0};
+    std::string name;
+    int x{0};
+    int y{0};
+    int width{0};
+    int height{0};
+    int pixel_width{0};
+    int pixel_height{0};
+    float pixel_scale_x{1.0f};
+    float pixel_scale_y{1.0f};
+};
+
+struct DisplayResolution
+{
+    int width{0};
+    int height{0};
+    int refresh_rate{0};
+};
+
 // ============================================================================
 // Camera Rig Types
 // ============================================================================
@@ -649,7 +756,9 @@ enum class CameraMode : uint8_t
     Orbit = 1,
     Follow = 2,
     Chase = 3,
-    Fixed = 4
+    Fixed = 4,
+    Surface = 5,
+    Explore = 6
 };
 
 enum class CameraTargetType : uint8_t
@@ -666,6 +775,7 @@ struct CameraTarget
     std::string name{};
     glm::dvec3 worldPoint{0.0, 0.0, 0.0};
     glm::vec3 localOffset{0.0f, 0.0f, 0.0f};
+    bool inspectionLight{false};
 };
 
 struct FreeCameraSettings
@@ -682,6 +792,9 @@ struct OrbitCameraSettings
     float yaw{0.0f};              // radians
     float pitch{0.0f};            // radians
     float lookSensitivity{0.0020f};
+    glm::vec3 referenceUp{0.0f, 1.0f, 0.0f};
+    glm::quat frame{1.0f, 0.0f, 0.0f, 0.0f}; // Orbit basis; referenceUp, yaw and pitch are frame-local.
+    std::optional<bool> syncRotation;
 };
 
 struct FollowCameraSettings
@@ -802,7 +915,7 @@ public:
     void set_shadow_mode(ShadowMode mode);
     ShadowMode get_shadow_mode() const;
 
-    // Shadow map resolution (square). Affects raster clipmap cascades + stabilization.
+    // Shadow map resolution (square). Affects raster CSM cascades + stabilization.
     void set_shadow_map_resolution(uint32_t resolution);
     uint32_t get_shadow_map_resolution() const;
 
@@ -838,6 +951,10 @@ public:
     // IBL (Image-Based Lighting)
     // ------------------------------------------------------------------------
 
+    // Override the visible background with a linear RGB color; retains IBL lighting.
+    void set_plain_background(bool enabled, const glm::vec3& color);
+    bool get_plain_background(glm::vec3& color) const;
+
     // Load global IBL asynchronously (returns false if failed to queue)
     bool load_global_ibl(const IBLPaths& paths);
 
@@ -869,6 +986,7 @@ public:
     // Clear all IBL volumes
     void clear_ibl_volumes();
 
+#if VKR_MESH
     // ------------------------------------------------------------------------
     // Objects / Instances
     // ------------------------------------------------------------------------
@@ -904,6 +1022,8 @@ public:
     bool set_gltf_instance_transform(const std::string& name, const Transform& transform);
     bool get_gltf_instance_transform(const std::string& name, TransformD& out) const;
     bool set_gltf_instance_transform(const std::string& name, const TransformD& transform);
+    bool set_gltf_instance_visual_rotation(const std::string& name, const glm::quat& rotation);
+    bool set_gltf_instance_visible(const std::string& name, bool visible);
 
     // Add primitive mesh instance
     bool add_primitive_instance(const std::string& name,
@@ -923,6 +1043,7 @@ public:
                                 const PrimitiveMaterial& material,
                                 const TransformD& transform);
 
+#if VKR_EFFECTS
     // Mesh VFX material profiles (procedural/primitive meshes).
     bool create_or_update_mesh_vfx_material(const std::string& materialName,
                                             const MeshVfxMaterialSettings& settings);
@@ -931,6 +1052,7 @@ public:
     bool remove_mesh_vfx_material(const std::string& materialName);
     bool apply_mesh_vfx_material_to_primitive(const std::string& primitiveName,
                                               const std::string& materialName);
+#endif
 
     // Blackbody emission material profiles (procedural/primitive meshes).
     bool create_or_update_blackbody_material(const std::string& materialName,
@@ -949,12 +1071,14 @@ public:
     // Remove mesh instance (primitives or custom meshes)
     bool remove_mesh_instance(const std::string& name);
 
+#if VKR_EFFECTS
     // Deferred decals (projected into G-Buffer normal/albedo, max 128 active).
     bool set_decal(const std::string& name, const Decal& decal);
     bool get_decal(const std::string& name, Decal& out) const;
     bool remove_decal(const std::string& name);
     size_t get_decal_count() const;
     void clear_decals();
+#endif
 
     // Get/set mesh instance transform
     bool get_mesh_instance_transform(const std::string& name, Transform& out) const;
@@ -965,13 +1089,16 @@ public:
     // Route a transform update to whichever runtime render instance owns this name.
     bool set_render_instance_transform(const std::string& name, const Transform& transform);
     bool set_render_instance_transform(const std::string& name, const TransformD& transform);
+    bool set_render_instance_transform(const std::string& name, const StellarPosition &position, const glm::quat &rotation, const glm::vec3 &scale);
 
     // Preload textures for an instance (useful before it becomes visible)
     void preload_instance_textures(const std::string& name);
 
     // Clear all dynamic instances
     void clear_all_instances();
+#endif
 
+#if VKR_PLANET
     // ------------------------------------------------------------------------
     // Planets
     // ------------------------------------------------------------------------
@@ -986,7 +1113,11 @@ public:
     bool get_planet(const std::string &name, PlanetInfo &out) const;
     size_t get_planet_count() const;
     bool get_planet(size_t index, PlanetInfo &out) const;
+    bool set_planet_position(const std::string &name, const StellarPosition &position);
+    void set_host_star(const std::string &name, const std::string &star, double temperature_k);
+    bool fly_to_body(const std::string &name, double altitude_m);
     bool set_planet_center(const std::string &name, const glm::dvec3 &center);
+    bool set_planet_spin(const std::string &name, double angle_rad);
     bool set_planet_radius(const std::string &name, double radius_m);
     bool set_planet_visible(const std::string &name, bool visible);
     bool set_planet_terrain(const std::string &name, bool terrain);
@@ -1054,7 +1185,9 @@ public:
     // Sun angular radius for soft planet->scene shadows.
     void set_sun_shadow_settings(const SunShadowSettings &settings);
     SunShadowSettings get_sun_shadow_settings() const;
+#endif
 
+#if VKR_MESH
     // ------------------------------------------------------------------------
     // Animation
     // ------------------------------------------------------------------------
@@ -1079,14 +1212,18 @@ public:
     bool set_instance_node_offset(const std::string& instanceName, const std::string& nodeName, const glm::mat4& offset);
     bool clear_instance_node_offset(const std::string& instanceName, const std::string& nodeName);
     void clear_all_instance_node_offsets(const std::string& instanceName);
+#endif
 
     // ------------------------------------------------------------------------
-    // Lighting - Directional (Sunlight)
+    // Lighting - Sunlight
     // ------------------------------------------------------------------------
 
     // Set sunlight direction (normalized automatically)
     void set_sunlight_direction(const glm::vec3& dir);
     glm::vec3 get_sunlight_direction() const;
+
+    // Use the named planet's center and radius for the sun. An empty name restores directional sunlight.
+    void set_sunlight_body(std::string_view name);
 
     // Set sunlight color and intensity
     void set_sunlight_color(const glm::vec3& color, float intensity);
@@ -1207,6 +1344,11 @@ public:
     // Camera mode and per-mode settings
     void set_camera_mode(CameraMode mode);
     CameraMode get_camera_mode() const;
+#if VKR_PLANET
+    void focus_explore_camera(double distance);
+#endif
+    bool camera_owns_movement_input() const;
+    std::optional<float> get_camera_move_speed_mps() const;
 
     void set_free_camera_settings(const FreeCameraSettings& settings);
     FreeCameraSettings get_free_camera_settings() const;
@@ -1220,8 +1362,10 @@ public:
     void set_chase_camera_settings(const ChaseCameraSettings& settings);
     ChaseCameraSettings get_chase_camera_settings() const;
 
+#if VKR_MESH
     // Convenience: set Orbit/Follow/Chase target from the engine's last pick.
     bool set_camera_target_from_last_pick();
+#endif
 
     // Align orbit camera's reference up vector to the target's local up (Y axis).
     void align_orbit_camera_up_to_target();
@@ -1240,7 +1384,14 @@ public:
     // Rendering
     // ------------------------------------------------------------------------
 
-    void set_render_scale(float scale); // 0.3 - 1.0
+    WindowSettings get_window_settings() const;
+    void apply_window_settings(const WindowSettings& settings);
+    std::vector<DisplayInfo> get_displays() const;
+    std::vector<DisplayResolution> get_display_resolutions(int display_index) const;
+
+    void set_logical_render_extent(uint32_t width, uint32_t height);
+
+    void set_render_scale(float scale); // 0.1 - 4.0
     float get_render_scale() const;
 
     // Enable/disable specific render passes by name
@@ -1263,6 +1414,7 @@ public:
 
     Stats get_stats() const;
 
+#if VKR_EFFECTS
     // ------------------------------------------------------------------------
     // Volumetrics (Cloud/Smoke/Flame)
     // ------------------------------------------------------------------------
@@ -1286,13 +1438,17 @@ public:
     bool get_rocket_plumes_enabled() const;
 
     bool get_rocket_plume(size_t index, RocketPlumeSettings& out) const;
+    // Grows the slot list as needed; intermediate slots start disabled.
     bool set_rocket_plume(size_t index, const RocketPlumeSettings& settings);
 
-    size_t get_max_rocket_plumes() const;
+    // Allocated slots, including disabled ones; not a fixed limit.
+    size_t get_rocket_plume_count() const;
 
     void set_rocket_plume_noise_texture_path(const std::string& assetPath);
     std::string get_rocket_plume_noise_texture_path() const;
+#endif
 
+#if VKR_PARTICLES
     // ------------------------------------------------------------------------
     // Particle Systems
     // ------------------------------------------------------------------------
@@ -1322,7 +1478,9 @@ public:
 
     // Preload a VFX texture (e.g., "vfx/flame.ktx2")
     void preload_particle_texture(const std::string& assetPath);
+#endif
 
+#if VKR_MESH
     // ------------------------------------------------------------------------
     // Picking / Selection
     // ------------------------------------------------------------------------
@@ -1554,6 +1712,7 @@ public:
                          const glm::vec4& color = glm::vec4(1.0f),
                          float duration_seconds = 0.0f,
                          bool depth_tested = true);
+#endif
 
 private:
     VulkanEngine* _engine;

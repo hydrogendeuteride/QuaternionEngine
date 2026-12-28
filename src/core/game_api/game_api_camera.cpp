@@ -6,7 +6,6 @@
 #include "scene/vk_scene.h"
 #include "scene/camera.h"
 #include "scene/camera/camera_rig.h"
-#include "scene/planet/planet_system.h"
 #include <glm/gtx/quaternion.hpp>
 #include <glm/gtx/norm.hpp>
 #include <cmath>
@@ -204,6 +203,8 @@ namespace
             case GameAPI::CameraMode::Follow: return ::CameraMode::Follow;
             case GameAPI::CameraMode::Chase: return ::CameraMode::Chase;
             case GameAPI::CameraMode::Fixed: return ::CameraMode::Fixed;
+            case GameAPI::CameraMode::Surface: return ::CameraMode::Surface;
+            case GameAPI::CameraMode::Explore: return ::CameraMode::Explore;
             default: return ::CameraMode::Free;
         }
     }
@@ -217,6 +218,8 @@ namespace
             case ::CameraMode::Follow: return GameAPI::CameraMode::Follow;
             case ::CameraMode::Chase: return GameAPI::CameraMode::Chase;
             case ::CameraMode::Fixed: return GameAPI::CameraMode::Fixed;
+            case ::CameraMode::Surface: return GameAPI::CameraMode::Surface;
+            case ::CameraMode::Explore: return GameAPI::CameraMode::Explore;
             default: return GameAPI::CameraMode::Free;
         }
     }
@@ -252,6 +255,7 @@ namespace
         t.name = target.name;
         t.world_point = WorldVec3(target.worldPoint);
         t.local_offset = target.localOffset;
+        t.inspection_light = target.inspectionLight;
         return t;
     }
 
@@ -262,6 +266,7 @@ namespace
         t.name = target.name;
         t.worldPoint = glm::dvec3(target.world_point);
         t.localOffset = target.local_offset;
+        t.inspectionLight = target.inspection_light;
         return t;
     }
 } // namespace
@@ -283,6 +288,7 @@ void Engine::set_camera_mode(CameraMode mode)
 
     if (_engine->_input)
     {
+        _engine->_input->set_mouse_capture(false);
         _engine->_input->set_cursor_mode(CursorMode::Normal);
     }
 
@@ -296,6 +302,49 @@ CameraMode Engine::get_camera_mode() const
         return CameraMode::Free;
     }
     return to_api_camera_mode(_engine->_sceneManager->getCameraRig().mode());
+}
+
+#if VKR_PLANET
+bool Engine::fly_to_body(const std::string &name, double altitude_m)
+{
+    if (!_engine || !_engine->_sceneManager) return false;
+    auto &scene = *_engine->_sceneManager;
+    return scene.getCameraRig().fly_to_body(scene, scene.getMainCamera(), name, altitude_m);
+}
+
+void Engine::focus_explore_camera(double distance)
+{
+    if (!_engine || !_engine->_sceneManager)
+    {
+        return;
+    }
+    if (_engine->_input)
+    {
+        _engine->_input->set_mouse_capture(false);
+        _engine->_input->set_cursor_mode(CursorMode::Normal);
+    }
+    SceneManager &scene = *_engine->_sceneManager;
+    scene.getCameraRig().focus_explore(scene, scene.getMainCamera(), distance);
+}
+#endif
+
+bool Engine::camera_owns_movement_input() const
+{
+    return _engine && _engine->_sceneManager && _engine->_sceneManager->getCameraRig().uses_explore_input();
+}
+
+std::optional<float> Engine::get_camera_move_speed_mps() const
+{
+    if (!_engine || !_engine->_sceneManager)
+    {
+        return std::nullopt;
+    }
+    const CameraRig &rig = _engine->_sceneManager->getCameraRig();
+    if (!rig.uses_free_input())
+    {
+        return std::nullopt;
+    }
+    return rig.uses_explore_input() ? rig.surface_settings().move_speed : rig.free_settings().move_speed;
 }
 
 // ----------------------------------------------------------------------------
@@ -347,6 +396,9 @@ void Engine::set_orbit_camera_settings(const OrbitCameraSettings& settings)
     s.yaw = settings.yaw;
     s.pitch = settings.pitch;
     s.look_sensitivity = settings.lookSensitivity;
+    s.reference_up = settings.referenceUp;
+    s.frame = settings.frame;
+    s.sync_rotation = settings.syncRotation;
 }
 
 OrbitCameraSettings Engine::get_orbit_camera_settings() const
@@ -363,6 +415,9 @@ OrbitCameraSettings Engine::get_orbit_camera_settings() const
     out.yaw = s.yaw;
     out.pitch = s.pitch;
     out.lookSensitivity = s.look_sensitivity;
+    out.referenceUp = s.reference_up;
+    out.frame = s.frame;
+    out.syncRotation = s.sync_rotation;
     return out;
 }
 
@@ -438,6 +493,7 @@ ChaseCameraSettings Engine::get_chase_camera_settings() const
 // Camera Target from Pick
 // ----------------------------------------------------------------------------
 
+#if VKR_MESH
 bool Engine::set_camera_target_from_last_pick()
 {
     if (!_engine || !_engine->_sceneManager)
@@ -465,23 +521,11 @@ bool Engine::set_camera_target_from_last_pick()
         WorldVec3 inst_t{};
         glm::quat inst_r{};
         glm::vec3 inst_s{};
-        if (_engine->_sceneManager->getMeshInstanceTRSWorld(pick.ownerName, inst_t, inst_r, inst_s))
+        if (_engine->_sceneManager->getMeshInstanceTRSWorld(pick.ownerName, inst_t, inst_r, inst_s) ||
+            _engine->_sceneManager->planet_bounds(pick.ownerName))
         {
             t.type = ::CameraTargetType::MeshInstance;
             t.name = pick.ownerName;
-        }
-        else if (PlanetSystem *planets = _engine->_sceneManager->get_planet_system())
-        {
-            if (PlanetSystem::PlanetBody *body = planets->find_body_by_name(pick.ownerName))
-            {
-                t.type = ::CameraTargetType::MeshInstance;
-                t.name = body->name;
-            }
-            else
-            {
-                t.type = ::CameraTargetType::WorldPoint;
-                t.world_point = pick.worldPos;
-            }
         }
         else
         {
@@ -533,6 +577,7 @@ bool Engine::set_camera_target_from_last_pick()
 // ----------------------------------------------------------------------------
 // Orbit Camera Reference Up Vector
 // ----------------------------------------------------------------------------
+#endif
 
 void Engine::align_orbit_camera_up_to_target()
 {

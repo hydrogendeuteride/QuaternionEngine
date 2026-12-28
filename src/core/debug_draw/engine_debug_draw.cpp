@@ -5,7 +5,9 @@
 #include "core/picking/picking_system.h"
 
 #include "render/renderpass.h"
+#if VKR_PARTICLES
 #include "render/passes/particles.h"
+#endif
 #include "scene/mesh_bvh.h"
 #include "scene/vk_scene.h"
 
@@ -147,6 +149,7 @@ void debug_draw_engine_layers(DebugDrawSystem *dd,
         }
     }
 
+#if VKR_PARTICLES
     // Particles: emitter + spawn radius + emission cone
     if (layer_on(DebugDrawLayer::Particles) && render_pass_manager)
     {
@@ -186,6 +189,7 @@ void debug_draw_engine_layers(DebugDrawSystem *dd,
             }
         }
     }
+#endif
 
     // Volumetrics: volume AABB + wind vector
     if (scene && context->enableVolumetrics && layer_on(DebugDrawLayer::Volumetrics))

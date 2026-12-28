@@ -1,6 +1,7 @@
 #pragma once
 
 #include <core/types.h>
+#include <functional>
 #include <render/renderpass.h>
 #include <render/graph/types.h>
 
@@ -16,8 +17,15 @@ public:
     void execute(VkCommandBuffer) override; // Not used directly; executed via render graph
     const char *getName() const override { return "Tonemap"; }
 
-    // Register pass in the render graph. Returns the LDR output image handle.
-    RGImageHandle register_graph(RenderGraph *graph, RGImageHandle hdrInput);
+    enum class Target { Preview, Capture, VideoSDR, VideoHDR, LinearSDR };
+
+    // Share one linear-light pyramid between the monitor and recording.
+    RGImageHandle register_bloom(RenderGraph *graph, RGImageHandle input);
+    RGImageHandle register_graph(RenderGraph *graph, RGImageHandle input, RGImageHandle bloom, Target target);
+
+    // Full-range RGBA16 UNORM, before overlays and independent of the swapchain.
+    bool videoHDR = false;
+    std::function<void(RenderGraph &, RGImageHandle)> videoOutput;
 
     // Runtime parameters
     void setExposure(float e) { _exposure = e; }
@@ -31,24 +39,20 @@ public:
     float bloomThreshold() const { return _bloomThreshold; }
     void setBloomIntensity(float i) { _bloomIntensity = i; }
     float bloomIntensity() const { return _bloomIntensity; }
+    void setHdrBlackBackground(bool enabled) { _hdrBlackBackground = enabled; }
+    bool hdrBlackBackground() const { return _hdrBlackBackground; }
 
 private:
-    void draw_tonemap(VkCommandBuffer cmd, EngineContext *ctx, const RGPassResources &res,
-                      RGImageHandle hdrInput);
-
     EngineContext *_context = nullptr;
-
-    VkPipeline _pipeline = VK_NULL_HANDLE;
-    VkPipelineLayout _pipelineLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout _inputSetLayout = VK_NULL_HANDLE;
 
     float _exposure = 1.0f;
     int _mode = 1; // default to ACES
 
     bool _bloomEnabled = true;
+    bool _hdrBlackBackground = false;
     float _bloomThreshold = 1.0f;
     float _bloomIntensity = 0.7f;
 
     DeletionQueue _deletionQueue;
 };
-

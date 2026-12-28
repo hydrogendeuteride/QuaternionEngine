@@ -267,14 +267,17 @@ namespace planet
     } // namespace
 
     void PlanetQuadtree::update(const WorldVec3 &body_center_world,
+                                const glm::dquat &body_to_world,
                                 double radius_m,
+                                double min_height_m,
                                 double max_height_m,
                                 const WorldVec3 &camera_world,
                                 const WorldVec3 &origin_world,
                                 const GPUSceneData &scene_data,
                                 VkExtent2D logical_extent,
                                 uint32_t patch_resolution,
-                                const HeightFaceSet *height_faces)
+                                const HeightFaceSet *height_faces,
+                                double polar_scale)
     {
         const std::vector<PatchKey> previous_visible_leaves = _visible_leaves;
         _visible_leaves.clear();
@@ -290,8 +293,19 @@ namespace planet
             logical_extent = VkExtent2D{1920, 1080};
         }
 
+        // An oblate body is the equatorial sphere scaled along its pole. Horizon tests run on
+        // that sphere, with the camera stretched by the inverse scale.
+        const bool oblate = polar_scale > 0.0 && polar_scale < 1.0;
+        const glm::dvec3 shape_scale(1.0, oblate ? polar_scale : 1.0, 1.0);
+        WorldVec3 sphere_camera = camera_world;
+        if (oblate)
+        {
+            const glm::dvec3 local = glm::conjugate(body_to_world) * (camera_world - body_center_world);
+            sphere_camera = body_center_world + body_to_world * (local / shape_scale);
+        }
+
         const bool rt_shadows_enabled = (scene_data.rtOptions.x != 0u) && (scene_data.rtOptions.z != 0u);
-        const double cam_alt_m = glm::length(camera_world - body_center_world) - radius_m;
+        const double cam_alt_m = glm::length(sphere_camera - body_center_world) - radius_m;
         const bool camera_outside = (cam_alt_m >= 0.0);
         const bool rt_guardrail_active =
                 _settings.rt_guardrail &&
@@ -360,8 +374,8 @@ namespace planet
         push_root(CubeFace::NegX);
         push_root(CubeFace::PosX);
 
-        const double height_guard = glm::max(0.0, max_height_m);
-        const double radius_for_horizon = radius_m + height_guard;
+        const double height_guard = glm::max(std::abs(min_height_m), std::abs(max_height_m));
+        const double radius_for_horizon = radius_m + (min_height_m < 0.0 ? min_height_m : height_guard);
 
         while (!stack.empty())
         {
@@ -372,14 +386,15 @@ namespace planet
             const PatchKey &k = n.key;
 
             const double patch_edge_m = cubesphere_patch_edge_m(radius_m, k.level);
-            const glm::dvec3 patch_dir = cubesphere_patch_center_direction(k.face, k.level, k.x, k.y);
+            const glm::dvec3 local_dir = cubesphere_patch_center_direction(k.face, k.level, k.x, k.y);
+            const glm::dvec3 patch_dir = body_to_world * local_dir;
 
             double cos_patch_radius = 1.0;
             double sin_patch_radius = 0.0;
             double patch_bound_r_m = 1.0;
             if (_settings.horizon_cull || _settings.frustum_cull)
             {
-                compute_patch_visibility_terms(k, patch_dir, radius_m, height_guard, cos_patch_radius, sin_patch_radius,
+                compute_patch_visibility_terms(k, local_dir, radius_m, height_guard, cos_patch_radius, sin_patch_radius,
                                                patch_bound_r_m);
             }
 
@@ -387,7 +402,7 @@ namespace planet
             {
                 if (!is_patch_visible_horizon(body_center_world,
                                               radius_for_horizon,
-                                              camera_world,
+                                              sphere_camera,
                                               patch_dir,
                                               cos_patch_radius,
                                               sin_patch_radius))
@@ -398,7 +413,7 @@ namespace planet
             }
 
             const WorldVec3 patch_center_world =
-                    body_center_world + patch_dir * radius_m;
+                    body_center_world + (oblate ? body_to_world * (shape_scale * local_dir) : patch_dir) * radius_m;
 
             if (_settings.frustum_cull)
             {
@@ -416,7 +431,9 @@ namespace planet
             // Screen-space error metric.
             const uint32_t safe_res = std::max(2u, patch_resolution);
             const double segments = static_cast<double>(safe_res - 1u);
-            const double error_m = 0.5 * patch_edge_m / segments;
+            const double step_m = patch_edge_m / segments;
+            // On a flat sphere the error is curvature across a cell diagonal.
+            const double error_m = height_guard > 0.0 ? 0.5 * step_m : step_m * step_m / (4.0 * radius_m);
             const float sse_px = static_cast<float>((error_m / dist_m) * static_cast<double>(proj_scale));
             const float local_variance = patch_local_variance(height_faces, k);
             const float terminator_factor = patch_terminator_weight(patch_dir, sun_dir);

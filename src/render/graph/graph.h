@@ -15,6 +15,9 @@ class EngineContext;
 class RenderGraph
 {
 public:
+    static constexpr VkPipelineStageFlags2 swapchain_acquire_stages =
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+
     RenderGraph();
     ~RenderGraph();
 
@@ -61,9 +64,11 @@ public:
     RGImageHandle import_gbuffer_extra();
 	RGImageHandle import_id_buffer();
 	RGImageHandle import_swapchain_image(uint32_t index);
+    void add_letterbox(RGImageHandle source, RGImageHandle target, RGImageHandle overlay, bool capture);
     void add_present_chain(RGImageHandle sourceDraw,
                            RGImageHandle targetSwapchain,
-                           std::function<void(RenderGraph&)> appendExtra = {});
+                           std::function<void(RenderGraph&)> appendExtra = {},
+                           RGImageHandle overlay = {});
 
     // --- Debug helpers ---
     struct RGDebugPassInfo
@@ -89,6 +94,7 @@ public:
         bool imported = true;
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkExtent2D extent{0,0};
+        uint32_t depth = 1;
         VkImageUsageFlags creationUsage = 0;
         int firstUse = -1;
         int lastUse = -1;

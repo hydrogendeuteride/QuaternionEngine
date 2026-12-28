@@ -2,6 +2,7 @@
 
 #include "render/renderpass.h"
 #include "render/graph/types.h"
+#include "render/passes/cloud_shadow.h"
 
 class RenderGraph;
 class RGPassResources;
@@ -18,7 +19,8 @@ public:
                         RGImageHandle drawHandle,
                         RGImageHandle depthHandle,
                         RGImageHandle surfacePositionHandle,
-                        RGImageHandle transmittanceLut = {});
+                        RGImageHandle transmittanceLut = {},
+                        CloudShadowMap cloudShadow = {});
 
 private:
     void draw_ocean(VkCommandBuffer cmd,
@@ -27,12 +29,12 @@ private:
                     RGImageHandle drawHandle,
                     RGImageHandle depthHandle,
                     RGImageHandle surfacePositionHandle,
-                    RGImageHandle transmittanceLut) const;
+                    RGImageHandle transmittanceLut,
+                    CloudShadowMap cloudShadow) const;
 
     EngineContext *_context{};
     VkDescriptorSetLayout _materialSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout _atmosphereSetLayout = VK_NULL_HANDLE;
-    mutable AllocatedImage _fallbackIbl2D{};
-    mutable AllocatedImage _fallbackBrdf2D{};
+    VkDescriptorSetLayout _bathymetrySetLayout = VK_NULL_HANDLE;
     mutable AllocatedImage _fallbackTransmittanceLut{};
 };

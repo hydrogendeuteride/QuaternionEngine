@@ -11,8 +11,10 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/MassProperties.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Body/BodyLockMulti.h>
+#include <Jolt/Physics/Body/MotionProperties.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -76,6 +78,23 @@ namespace Physics
                 return 0.0;
             }
             return std::min(distance, static_cast<double>(FLT_MAX));
+        }
+
+        bool try_make_jolt_body_id(const BodyId id, JPH::BodyID &out)
+        {
+            if (!id.is_valid() || (id.value & JPH::BodyID::cBroadPhaseBit) != 0)
+            {
+                out = JPH::BodyID();
+                return false;
+            }
+
+            out = JPH::BodyID(id.value);
+            return true;
+        }
+
+        bool is_jolt_body_added(const JPH::BodyInterface &bi, const BodyId id, JPH::BodyID &out)
+        {
+            return try_make_jolt_body_id(id, out) && bi.IsAdded(out);
         }
 
         JPH::RefConst<JPH::Shape> create_jolt_compound_child_shape(const PrimitiveShapeVariant &shape)
@@ -204,6 +223,38 @@ namespace Physics
 
             out.mass_properties.mInertia.SetColumn4(3, JPH::Vec4(0, 0, 0, 1));
             return out;
+        }
+
+        JPH::MassProperties to_jolt_mass_properties(
+                const MassProperties &properties)
+        {
+            JPH::MassProperties out{};
+            out.mMass = static_cast<float>(properties.mass_kg);
+            out.mInertia = JPH::Mat44::sZero();
+            for (uint32_t row = 0; row < 3; ++row)
+            {
+                for (uint32_t column = 0; column < 3; ++column)
+                {
+                    out.mInertia(row, column) = static_cast<float>(
+                            properties.inertia_local_kgm2[column][row]);
+                }
+            }
+            out.mInertia(3, 3) = 1.0f;
+            return out;
+        }
+
+        glm::dmat3 from_jolt_inertia(const JPH::Mat44 &inertia)
+        {
+            glm::dmat3 out(0.0);
+            for (uint32_t row = 0; row < 3; ++row)
+            {
+                for (uint32_t column = 0; column < 3; ++column)
+                {
+                    out[column][row] =
+                            static_cast<double>(inertia(row, column));
+                }
+            }
+            return symmetrized(out);
         }
     } // namespace
 
@@ -400,6 +451,7 @@ namespace Physics
                 e1.point = p1;
                 e1.normal = to_glm_vec3(manifold.mWorldSpaceNormal);
                 e1.penetration_depth = manifold.mPenetrationDepth;
+                e1.relative_velocity = to_glm_vec3(body1.GetLinearVelocity() - body2.GetLinearVelocity());
                 e1.self_layer = body1.GetObjectLayer();
                 e1.other_layer = body2.GetObjectLayer();
                 e1.self_user_data = body1.GetUserData();
@@ -412,6 +464,7 @@ namespace Physics
                 e2.other_sub_shape_id = e1.self_sub_shape_id;
                 e2.point = p2;
                 e2.normal = -e1.normal;
+                e2.relative_velocity = -e1.relative_velocity;
                 e2.self_layer = body2.GetObjectLayer();
                 e2.other_layer = body1.GetObjectLayer();
                 e2.self_user_data = body2.GetUserData();
@@ -712,6 +765,10 @@ namespace Physics
             {
                 continue;
             }
+            if (!bi.IsAdded(id))
+            {
+                continue;
+            }
 
             const JPH::RVec3 p = bi.GetPosition(id);
             const JPH::Quat q = bi.GetRotation(id);
@@ -744,6 +801,10 @@ namespace Physics
         for (const JPH::BodyID &id : body_ids)
         {
             if (id.IsInvalid())
+            {
+                continue;
+            }
+            if (!bi.IsAdded(id))
             {
                 continue;
             }
@@ -1098,6 +1159,24 @@ namespace Physics
         }
 
         JPH::RefConst<JPH::Shape> jolt_shape = create_jolt_shape(settings.shape);
+        if (jolt_shape && settings.has_explicit_mass_properties &&
+            settings.mass_properties.valid())
+        {
+            const glm::dvec3 center =
+                    settings.mass_properties.center_of_mass_local_m;
+            const JPH::Vec3 desired_center(
+                    static_cast<float>(center.x),
+                    static_cast<float>(center.y),
+                    static_cast<float>(center.z));
+            const JPH::Vec3 offset =
+                    desired_center - jolt_shape->GetCenterOfMass();
+            if (offset.LengthSq() > 1.0e-12f)
+            {
+                jolt_shape = new JPH::OffsetCenterOfMassShape(
+                        jolt_shape.GetPtr(), offset);
+            }
+        }
+        std::scoped_lock layer_lock(_layer_mutex);
 
         MotionType motion = settings.motion_type;
         if (jolt_shape && jolt_shape->MustBeStatic() && motion != MotionType::Static)
@@ -1114,6 +1193,8 @@ namespace Physics
             to_jolt_layer(settings.layer, motion));
 
         body_settings.mUserData = settings.user_data;
+        body_settings.mMotionQuality = settings.continuous_collision
+                ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
 
         // Physical properties
         body_settings.mFriction = settings.friction;
@@ -1145,7 +1226,15 @@ namespace Physics
             std::optional<CompoundMassPropertiesOverride> custom_mass_properties =
                 compound ? build_compound_mass_properties_override(*compound) : std::optional<CompoundMassPropertiesOverride>{};
 
-            if (custom_mass_properties.has_value())
+            if (settings.has_explicit_mass_properties &&
+                settings.mass_properties.valid())
+            {
+                body_settings.mOverrideMassProperties =
+                        JPH::EOverrideMassProperties::MassAndInertiaProvided;
+                body_settings.mMassPropertiesOverride =
+                        to_jolt_mass_properties(settings.mass_properties);
+            }
+            else if (custom_mass_properties.has_value())
             {
                 if (settings.has_explicit_mass && std::isfinite(settings.mass) && settings.mass > 0.0f)
                 {
@@ -1195,33 +1284,45 @@ namespace Physics
 
     void JoltPhysicsWorld::destroy_body(BodyId id)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized || !try_make_jolt_body_id(id, jolt_id))
         {
             return;
-        } {
-            std::scoped_lock lock(_callbacks_mutex);
-            _callbacks.erase(id.value);
-        }
-        {
-            std::scoped_lock lock(_debug_bodies_mutex);
-            _debug_bodies.erase(id.value);
         }
 
-        JPH::BodyID jolt_id(id.value);
+        auto erase_body_metadata = [this, id]() {
+            {
+                std::scoped_lock lock(_callbacks_mutex);
+                _callbacks.erase(id.value);
+            }
+            {
+                std::scoped_lock lock(_debug_bodies_mutex);
+                _debug_bodies.erase(id.value);
+            }
+        };
+
+        std::scoped_lock layer_lock(_layer_mutex);
         JPH::BodyInterface &bi = _physics_system.GetBodyInterface();
+        if (!bi.IsAdded(jolt_id))
+        {
+            erase_body_metadata();
+            return;
+        }
 
         bi.RemoveBody(jolt_id);
         bi.DestroyBody(jolt_id);
+        erase_body_metadata();
     }
 
     bool JoltPhysicsWorld::is_body_valid(BodyId id) const
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized || !try_make_jolt_body_id(id, jolt_id))
         {
             return false;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
         return _physics_system.GetBodyInterface().IsAdded(jolt_id);
     }
 
@@ -1233,12 +1334,13 @@ namespace Physics
     {
         BodyTransform result;
 
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized || !try_make_jolt_body_id(id, jolt_id))
         {
             return result;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock layer_lock(_layer_mutex);
         JPH::BodyLockRead lock(_physics_system.GetBodyLockInterface(), jolt_id);
 
         if (!lock.Succeeded())
@@ -1277,36 +1379,121 @@ namespace Physics
 
     glm::vec3 JoltPhysicsWorld::get_linear_velocity(BodyId id) const
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return glm::vec3(0.0f);
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return glm::vec3(0.0f);
+        }
+
         JPH::Vec3 v = _physics_system.GetBodyInterface().GetLinearVelocity(jolt_id);
         return glm::vec3(v.GetX(), v.GetY(), v.GetZ());
     }
 
     glm::vec3 JoltPhysicsWorld::get_angular_velocity(BodyId id) const
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return glm::vec3(0.0f);
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return glm::vec3(0.0f);
+        }
+
         JPH::Vec3 v = _physics_system.GetBodyInterface().GetAngularVelocity(jolt_id);
         return glm::vec3(v.GetX(), v.GetY(), v.GetZ());
     }
 
+    glm::vec3 JoltPhysicsWorld::get_unit_inertia(BodyId id) const
+    {
+        MassProperties properties{};
+        if (!get_mass_properties(id, properties))
+        {
+            return glm::vec3(0.0f);
+        }
+        return glm::vec3(
+                properties.inertia_local_kgm2[0][0] / properties.mass_kg,
+                properties.inertia_local_kgm2[1][1] / properties.mass_kg,
+                properties.inertia_local_kgm2[2][2] / properties.mass_kg);
+    }
+
+    bool JoltPhysicsWorld::get_mass_properties(
+            const BodyId id,
+            MassProperties &out) const
+    {
+        out = {};
+        JPH::BodyID jolt_id;
+        if (!_initialized || !try_make_jolt_body_id(id, jolt_id))
+        {
+            return false;
+        }
+        std::scoped_lock lock(_layer_mutex);
+        JPH::BodyLockRead body_lock(_physics_system.GetBodyLockInterface(), jolt_id);
+        if (!body_lock.Succeeded())
+        {
+            return false;
+        }
+
+        const JPH::Body &body = body_lock.GetBody();
+        if (!body.IsDynamic())
+        {
+            return false;
+        }
+
+        const JPH::MotionProperties *motion = body.GetMotionProperties();
+        if (motion == nullptr)
+        {
+            return false;
+        }
+
+        const float inv_mass = motion->GetInverseMass();
+        if (!(inv_mass > 0.0f) || !std::isfinite(inv_mass))
+        {
+            return false;
+        }
+
+        JPH::Mat44 inertia = JPH::Mat44::sZero();
+        if (!inertia.SetInversed3x3(motion->GetLocalSpaceInverseInertia()))
+        {
+            return false;
+        }
+
+        const JPH::Vec3 center = body.GetShape()->GetCenterOfMass();
+        out = {
+                .mass_kg = 1.0 / static_cast<double>(inv_mass),
+                .center_of_mass_local_m = {
+                        static_cast<double>(center.GetX()),
+                        static_cast<double>(center.GetY()),
+                        static_cast<double>(center.GetZ()),
+                },
+                .inertia_local_kgm2 = from_jolt_inertia(inertia),
+        };
+        return out.valid();
+    }
+
     uint64_t JoltPhysicsWorld::get_user_data(BodyId id) const
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return 0;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return 0;
+        }
+
         return _physics_system.GetBodyInterface().GetUserData(jolt_id);
     }
 
@@ -1316,12 +1503,18 @@ namespace Physics
 
     void JoltPhysicsWorld::set_position(BodyId id, const glm::dvec3 &position)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().SetPosition(
             jolt_id,
             JPH::RVec3(position.x, position.y, position.z),
@@ -1330,12 +1523,18 @@ namespace Physics
 
     void JoltPhysicsWorld::set_rotation(BodyId id, const glm::quat &rotation)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().SetRotation(
             jolt_id,
             JPH::Quat(rotation.x, rotation.y, rotation.z, rotation.w),
@@ -1344,12 +1543,18 @@ namespace Physics
 
     void JoltPhysicsWorld::set_transform(BodyId id, const glm::dvec3 &position, const glm::quat &rotation)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().SetPositionAndRotation(
             jolt_id,
             JPH::RVec3(position.x, position.y, position.z),
@@ -1359,12 +1564,18 @@ namespace Physics
 
     void JoltPhysicsWorld::set_linear_velocity(BodyId id, const glm::vec3 &velocity)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().SetLinearVelocity(
             jolt_id,
             JPH::Vec3(velocity.x, velocity.y, velocity.z));
@@ -1372,36 +1583,151 @@ namespace Physics
 
     void JoltPhysicsWorld::set_angular_velocity(BodyId id, const glm::vec3 &velocity)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().SetAngularVelocity(
             jolt_id,
             JPH::Vec3(velocity.x, velocity.y, velocity.z));
     }
 
+    bool JoltPhysicsWorld::set_mass(BodyId id, float mass)
+    {
+        JPH::BodyID jolt_id;
+        if (!_initialized || !(mass > 0.0f) || !std::isfinite(mass) ||
+            !try_make_jolt_body_id(id, jolt_id))
+        {
+            return false;
+        }
+
+        std::scoped_lock lock(_layer_mutex);
+        JPH::BodyLockWrite body_lock(_physics_system.GetBodyLockInterface(), jolt_id);
+        if (!body_lock.Succeeded())
+        {
+            return false;
+        }
+
+        JPH::Body &body = body_lock.GetBody();
+        if (!body.IsDynamic() || body.GetShape() == nullptr)
+        {
+            return false;
+        }
+
+        JPH::MotionProperties *motion = body.GetMotionProperties();
+        if (motion == nullptr)
+        {
+            return false;
+        }
+
+        motion->ScaleToMass(mass);
+        return true;
+    }
+
+    bool JoltPhysicsWorld::set_mass_properties(
+            const BodyId id,
+            const MassProperties &properties)
+    {
+        JPH::BodyID jolt_id;
+        if (!_initialized || !properties.valid() ||
+            !try_make_jolt_body_id(id, jolt_id))
+        {
+            return false;
+        }
+
+        CollisionShape source_shape{};
+        {
+            std::scoped_lock lock(_debug_bodies_mutex);
+            const auto it = _debug_bodies.find(id.value);
+            if (it == _debug_bodies.end())
+            {
+                return false;
+            }
+            source_shape = it->second.shape;
+        }
+
+        JPH::RefConst<JPH::Shape> shape = create_jolt_shape(source_shape);
+        if (!shape)
+        {
+            return false;
+        }
+        const glm::dvec3 center = properties.center_of_mass_local_m;
+        const JPH::Vec3 desired_center(
+                static_cast<float>(center.x),
+                static_cast<float>(center.y),
+                static_cast<float>(center.z));
+        const JPH::Vec3 offset = desired_center - shape->GetCenterOfMass();
+        if (offset.LengthSq() > 1.0e-12f)
+        {
+            shape = new JPH::OffsetCenterOfMassShape(
+                    shape.GetPtr(), offset);
+        }
+
+        std::scoped_lock layer_lock(_layer_mutex);
+        JPH::BodyInterface &body_interface =
+                _physics_system.GetBodyInterface();
+        if (!body_interface.IsAdded(jolt_id))
+        {
+            return false;
+        }
+        body_interface.SetShape(
+                jolt_id,
+                shape.GetPtr(),
+                false,
+                JPH::EActivation::Activate);
+
+        JPH::BodyLockWrite body_lock(
+                _physics_system.GetBodyLockInterface(), jolt_id);
+        if (!body_lock.Succeeded())
+        {
+            return false;
+        }
+        JPH::Body &body = body_lock.GetBody();
+        JPH::MotionProperties *motion = body.GetMotionProperties();
+        if (!body.IsDynamic() || motion == nullptr)
+        {
+            return false;
+        }
+        motion->SetMassProperties(
+                motion->GetAllowedDOFs(),
+                to_jolt_mass_properties(properties));
+        return true;
+    }
+
     void JoltPhysicsWorld::set_user_data(BodyId id, uint64_t user_data)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().SetUserData(jolt_id, user_data);
     }
 
     void JoltPhysicsWorld::set_gravity_scale(BodyId id, float scale)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized || !try_make_jolt_body_id(id, jolt_id))
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock layer_lock(_layer_mutex);
         JPH::BodyLockWrite lock(_physics_system.GetBodyLockInterface(), jolt_id);
         if (lock.Succeeded())
         {
@@ -1411,14 +1737,15 @@ namespace Physics
 
     bool JoltPhysicsWorld::set_motion_type(BodyId id, MotionType motion_type)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return false;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock layer_lock(_layer_mutex);
         JPH::BodyInterface &bi = _physics_system.GetBodyInterface();
-        if (!bi.IsAdded(jolt_id))
+        if (!is_jolt_body_added(bi, id, jolt_id))
         {
             return false;
         }
@@ -1453,14 +1780,15 @@ namespace Physics
 
     MotionType JoltPhysicsWorld::get_motion_type(BodyId id) const
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return MotionType::Static;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock layer_lock(_layer_mutex);
         const JPH::BodyInterface &bi = _physics_system.GetBodyInterface();
-        if (!bi.IsAdded(jolt_id))
+        if (!is_jolt_body_added(bi, id, jolt_id))
         {
             return MotionType::Static;
         }
@@ -1480,12 +1808,18 @@ namespace Physics
 
     void JoltPhysicsWorld::add_force(BodyId id, const glm::vec3 &force)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().AddForce(
             jolt_id,
             JPH::Vec3(force.x, force.y, force.z));
@@ -1493,12 +1827,18 @@ namespace Physics
 
     void JoltPhysicsWorld::add_impulse(BodyId id, const glm::vec3 &impulse)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().AddImpulse(
             jolt_id,
             JPH::Vec3(impulse.x, impulse.y, impulse.z));
@@ -1506,12 +1846,18 @@ namespace Physics
 
     void JoltPhysicsWorld::add_torque(BodyId id, const glm::vec3 &torque)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().AddTorque(
             jolt_id,
             JPH::Vec3(torque.x, torque.y, torque.z));
@@ -1519,34 +1865,52 @@ namespace Physics
 
     void JoltPhysicsWorld::activate(BodyId id)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().ActivateBody(jolt_id);
     }
 
     void JoltPhysicsWorld::deactivate(BodyId id)
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return;
+        }
+
         _physics_system.GetBodyInterface().DeactivateBody(jolt_id);
     }
 
     bool JoltPhysicsWorld::is_active(BodyId id) const
     {
-        if (!_initialized || !id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!_initialized)
         {
             return false;
         }
 
-        JPH::BodyID jolt_id(id.value);
+        std::scoped_lock lock(_layer_mutex);
+        if (!is_jolt_body_added(_physics_system.GetBodyInterface(), id, jolt_id))
+        {
+            return false;
+        }
+
         return _physics_system.GetBodyInterface().IsActive(jolt_id);
     }
 
@@ -1664,16 +2028,17 @@ namespace Physics
         const glm::vec3 dir_norm = safe_normalize(direction, glm::vec3(0.0f, -1.0f, 0.0f));
 
         JPH::RefConst<JPH::Shape> jolt_shape = create_jolt_shape(shape);
-        const JPH::Mat44 shape_com = JPH::Mat44::sTranslation(jolt_shape->GetCenterOfMass());
-
-        const JPH::RMat44 com_start =
+        const JPH::RMat44 world_transform =
                 JPH::RMat44::sTranslation(JPH::RVec3(origin.x, origin.y, origin.z)) *
-                JPH::Mat44::sRotation(JPH::Quat(rotation.x, rotation.y, rotation.z, rotation.w)) *
-                shape_com;
+                JPH::Mat44::sRotation(JPH::Quat(rotation.x, rotation.y, rotation.z, rotation.w));
 
         const JPH::Vec3 cast_dir = JPH::Vec3(dir_norm.x, dir_norm.y, dir_norm.z) * max_distance_f;
-        const JPH::RShapeCast shape_cast(jolt_shape.GetPtr(), JPH::Vec3::sOne(), com_start, cast_dir);
-        const JPH::RVec3 base_offset = com_start.GetTranslation();
+        const JPH::RShapeCast shape_cast =
+                JPH::RShapeCast::sFromWorldTransform(jolt_shape.GetPtr(),
+                                                     JPH::Vec3::sOne(),
+                                                     world_transform,
+                                                     cast_dir);
+        const JPH::RVec3 base_offset = world_transform.GetTranslation();
 
         JoltQuery::LayerMaskFilter layer_filter(options.layer_mask);
         JoltQuery::IgnoreBodyAndSensorsFilter body_filter(options.ignore_body, options.include_sensors,
@@ -1837,7 +2202,8 @@ namespace Physics
 
     void JoltPhysicsWorld::set_body_callbacks(BodyId id, const BodyCallbacks &callbacks)
     {
-        if (!id.is_valid())
+        JPH::BodyID jolt_id;
+        if (!try_make_jolt_body_id(id, jolt_id))
         {
             return;
         }
@@ -1858,12 +2224,15 @@ namespace Physics
 
     JointId JoltPhysicsWorld::create_fixed_joint(BodyId body_a, BodyId body_b)
     {
-        if (!_initialized || !body_a.is_valid() || !body_b.is_valid())
+        JPH::BodyID jolt_a;
+        JPH::BodyID jolt_b;
+        if (!_initialized || !try_make_jolt_body_id(body_a, jolt_a) || !try_make_jolt_body_id(body_b, jolt_b))
         {
             return JointId{};
         }
 
-        const JPH::BodyID bodies[2] = {JPH::BodyID(body_a.value), JPH::BodyID(body_b.value)};
+        std::scoped_lock layer_lock(_layer_mutex);
+        const JPH::BodyID bodies[2] = {jolt_a, jolt_b};
         JPH::BodyLockMultiWrite lock(_physics_system.GetBodyLockInterface(), bodies, 2);
         JPH::Body *b1 = lock.GetBody(0);
         JPH::Body *b2 = lock.GetBody(1);
@@ -1896,7 +2265,9 @@ namespace Physics
 
     JointId JoltPhysicsWorld::create_hinge_joint(BodyId body_a, BodyId body_b, const HingeJointSettings &settings)
     {
-        if (!_initialized || !body_a.is_valid() || !body_b.is_valid())
+        JPH::BodyID jolt_a;
+        JPH::BodyID jolt_b;
+        if (!_initialized || !try_make_jolt_body_id(body_a, jolt_a) || !try_make_jolt_body_id(body_b, jolt_b))
         {
             return JointId{};
         }
@@ -1905,7 +2276,8 @@ namespace Physics
         glm::vec3 normal;
         compute_basis(axis, normal);
 
-        const JPH::BodyID bodies[2] = {JPH::BodyID(body_a.value), JPH::BodyID(body_b.value)};
+        std::scoped_lock layer_lock(_layer_mutex);
+        const JPH::BodyID bodies[2] = {jolt_a, jolt_b};
         JPH::BodyLockMultiWrite lock(_physics_system.GetBodyLockInterface(), bodies, 2);
         JPH::Body *b1 = lock.GetBody(0);
         JPH::Body *b2 = lock.GetBody(1);
@@ -1954,7 +2326,9 @@ namespace Physics
 
     JointId JoltPhysicsWorld::create_slider_joint(BodyId body_a, BodyId body_b, const SliderJointSettings &settings)
     {
-        if (!_initialized || !body_a.is_valid() || !body_b.is_valid())
+        JPH::BodyID jolt_a;
+        JPH::BodyID jolt_b;
+        if (!_initialized || !try_make_jolt_body_id(body_a, jolt_a) || !try_make_jolt_body_id(body_b, jolt_b))
         {
             return JointId{};
         }
@@ -1963,7 +2337,8 @@ namespace Physics
         glm::vec3 normal;
         compute_basis(axis, normal);
 
-        const JPH::BodyID bodies[2] = {JPH::BodyID(body_a.value), JPH::BodyID(body_b.value)};
+        std::scoped_lock layer_lock(_layer_mutex);
+        const JPH::BodyID bodies[2] = {jolt_a, jolt_b};
         JPH::BodyLockMultiWrite lock(_physics_system.GetBodyLockInterface(), bodies, 2);
         JPH::Body *b1 = lock.GetBody(0);
         JPH::Body *b2 = lock.GetBody(1);
@@ -2036,6 +2411,7 @@ namespace Physics
 
         if (constraint != nullptr)
         {
+            std::scoped_lock layer_lock(_layer_mutex);
             _physics_system.RemoveConstraint(constraint);
         }
     }

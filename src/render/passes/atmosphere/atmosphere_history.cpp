@@ -46,7 +46,7 @@ void AtmospherePass::ensure_transmittance_lut_image()
     _transmittanceLut = _context->getResources()->create_image(extent, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
 }
 
-void AtmospherePass::release_history_images()
+void AtmospherePass::release_history_images(bool deferred)
 {
     if (!_context || !_context->getResources())
     {
@@ -58,7 +58,10 @@ void AtmospherePass::release_history_images()
     {
         if (image.image != VK_NULL_HANDLE)
         {
-            resources->destroy_image(image);
+            if (deferred && _context->currentFrame)
+                _context->currentFrame->_deletionQueue.push_function([resources, old = image]() { resources->destroy_image(old); });
+            else
+                resources->destroy_image(image);
         }
         image = {};
     }
@@ -66,7 +69,10 @@ void AtmospherePass::release_history_images()
     {
         if (image.image != VK_NULL_HANDLE)
         {
-            resources->destroy_image(image);
+            if (deferred && _context->currentFrame)
+                _context->currentFrame->_deletionQueue.push_function([resources, old = image]() { resources->destroy_image(old); });
+            else
+                resources->destroy_image(image);
         }
         image = {};
     }
@@ -112,7 +118,7 @@ void AtmospherePass::ensure_history_images(VkExtent2D extent)
         return;
     }
 
-    release_history_images();
+    release_history_images(true);
 
     ResourceManager *resources = _context->getResources();
     const VkExtent3D image_extent{extent.width, extent.height, 1u};

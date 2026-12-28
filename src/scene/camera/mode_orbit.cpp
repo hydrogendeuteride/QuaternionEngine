@@ -5,6 +5,7 @@
 #include <scene/vk_scene.h>
 
 #include <core/input/input_system.h>
+#include <core/math/finite.h>
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtx/quaternion.hpp>
@@ -14,14 +15,9 @@
 
 namespace
 {
-    bool is_finite_vec3(const glm::vec3 &v)
-    {
-        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-    }
-
     glm::vec3 safe_normalize(const glm::vec3 &v, const glm::vec3 &fallback)
     {
-        if (!is_finite_vec3(v))
+        if (!MathUtil::finite(v))
         {
             return glm::normalize(fallback);
         }
@@ -33,6 +29,22 @@ namespace
         }
 
         return v * (1.0f / std::sqrt(len2));
+    }
+
+    glm::quat safe_frame(const glm::quat &frame)
+    {
+        const float len2 = glm::dot(frame, frame);
+        if (!std::isfinite(len2) || len2 < 1.0e-12f)
+        {
+            return glm::identity<glm::quat>();
+        }
+        return frame * (1.0f / std::sqrt(len2));
+    }
+
+    glm::quat orbit_frame(const OrbitCameraSettings &settings, const CameraTrackingPose &target)
+    {
+        // A synchronized orbit uses the surface's map axes, including its pole.
+        return settings.sync_rotation.value_or(false) ? glm::quat(target.rotation) : safe_frame(settings.frame);
     }
 
     void build_orbit_plane_basis(const glm::vec3 &reference_up, glm::vec3 &out_forward_base, glm::vec3 &out_right_base)
@@ -105,24 +117,21 @@ void OrbitCameraMode::on_activate(SceneManager &scene, Camera &camera)
     }
 
     // Derive yaw/pitch/distance from current camera pose to avoid snapping.
-    WorldVec3 target_pos{};
-    glm::quat target_rot{};
-    if (!scene.getCameraRig().resolve_target(scene, _settings.target, target_pos, target_rot))
+    CameraTrackingPose target{};
+    if (!scene.getCameraRig().resolve_tracking_target(scene, _settings.target, target))
     {
         return;
     }
 
-    WorldVec3 to_cam = camera.position_world - target_pos;
-    double dist = glm::length(to_cam);
+    WorldVec3 to_cam = camera.position_world - target.position;
+    const double dist = glm::length(to_cam);
     if (!std::isfinite(dist) || dist < 0.001)
     {
-        dist = _settings.distance;
+        return;
     }
     _settings.distance = dist;
 
-    glm::vec3 dir = glm::normalize(glm::vec3(to_cam / dist)); // target -> camera
-
-    // Compute yaw and pitch relative to the reference up vector.
+    const glm::vec3 dir = glm::conjugate(orbit_frame(_settings, target)) * glm::vec3(to_cam / dist);
     const glm::vec3 up = safe_normalize(_settings.reference_up, glm::vec3(0.0f, 1.0f, 0.0f));
     glm::vec3 forward_base{};
     glm::vec3 right_base{};
@@ -163,12 +172,12 @@ void OrbitCameraMode::process_input(SceneManager & /*scene*/,
         if (e.type == InputEvent::Type::MouseButtonDown && e.mouse_button == MouseButton::Right)
         {
             _rmb_down = true;
-            input.set_cursor_mode(CursorMode::Relative);
+            input.set_mouse_capture(true);
         }
         else if (e.type == InputEvent::Type::MouseButtonUp && e.mouse_button == MouseButton::Right)
         {
             _rmb_down = false;
-            input.set_cursor_mode(CursorMode::Normal);
+            input.set_mouse_capture(false);
         }
         else if (e.type == InputEvent::Type::MouseMove && _rmb_down)
         {
@@ -207,15 +216,14 @@ void OrbitCameraMode::process_input(SceneManager & /*scene*/,
     if (_rmb_down && !st.mouse_down(MouseButton::Right))
     {
         _rmb_down = false;
-        input.set_cursor_mode(CursorMode::Normal);
+        input.set_mouse_capture(false);
     }
 }
 
 void OrbitCameraMode::update(SceneManager &scene, Camera &camera, float /*dt*/)
 {
-    WorldVec3 target_pos{};
-    glm::quat target_rot{};
-    if (!scene.getCameraRig().resolve_target(scene, _settings.target, target_pos, target_rot))
+    CameraTrackingPose target{};
+    if (!scene.getCameraRig().resolve_tracking_target(scene, _settings.target, target))
     {
         return;
     }
@@ -229,14 +237,12 @@ void OrbitCameraMode::update(SceneManager &scene, Camera &camera, float /*dt*/)
     };
 
     float yaw = wrap_pi(_settings.yaw);
-    float pitch = std::clamp(_settings.pitch,
-                             -glm::half_pi<float>() + 0.01f,
-                             glm::half_pi<float>() - 0.01f);
+    const float limit = glm::half_pi<float>() - (_settings.sync_rotation.value_or(false) ? 0.0f : 0.01f);
+    float pitch = std::clamp(_settings.pitch, -limit, limit);
     _settings.yaw = yaw;
     _settings.pitch = pitch;
     double dist = std::clamp(_settings.distance, OrbitCameraSettings::kMinDistance, OrbitCameraSettings::kMaxDistance);
 
-    // Build orbit frame based on reference up vector.
     const glm::vec3 up = safe_normalize(_settings.reference_up, glm::vec3(0.0f, 1.0f, 0.0f));
     glm::vec3 forward_base{};
     glm::vec3 right_base{};
@@ -248,8 +254,9 @@ void OrbitCameraMode::update(SceneManager &scene, Camera &camera, float /*dt*/)
     const glm::vec3 right = glm::rotate(yaw_q, right_base);
     const glm::quat pitch_q = glm::angleAxis(pitch, right);
 
-    const glm::vec3 backward_world = glm::normalize(glm::rotate(pitch_q, forward_yawed)); // target -> camera
+    const glm::vec3 backward = glm::normalize(glm::rotate(pitch_q, forward_yawed));
+    const glm::quat frame = orbit_frame(_settings, target);
 
-    camera.position_world = target_pos + glm::dvec3(backward_world) * dist;
-    camera.orientation = orientation_from_backward_and_up(backward_world, up);
+    camera.position_world = target.position + glm::dvec3(frame * backward) * dist;
+    camera.orientation = frame * orientation_from_backward_and_up(backward, up);
 }

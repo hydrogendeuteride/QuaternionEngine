@@ -68,18 +68,15 @@ bool PipelineManager::getGraphics(const std::string &name, VkPipeline &pipeline,
 {
     auto it = _graphicsPipelines.find(name);
     if (it == _graphicsPipelines.end()) return false;
-    pipeline = it->second.pipeline;
-    layout = it->second.layout;
+    pipeline = it->second.handles.pipeline;
+    layout = it->second.handles.layout;
     return pipeline != VK_NULL_HANDLE && layout != VK_NULL_HANDLE;
 }
 
-bool PipelineManager::getMaterialPipeline(const std::string &name, MaterialPipeline &out) const
+MaterialPipeline *PipelineManager::getMaterialPipeline(const std::string &name)
 {
-    VkPipeline p{}; VkPipelineLayout l{};
-    if (!getGraphics(name, p, l)) return false;
-    out.pipeline = p;
-    out.layout = l;
-    return true;
+    auto it = _graphicsPipelines.find(name);
+    return it == _graphicsPipelines.end() ? nullptr : &it->second.handles;
 }
 
 void PipelineManager::hotReloadChanged()
@@ -109,14 +106,9 @@ void PipelineManager::hotReloadChanged()
 
             if (needReload)
             {
-                GraphicsPipelineRecord fresh = rec;
-                // Do not touch existing pipeline here; async worker will build into a fresh record.
-                fresh.pipeline = VK_NULL_HANDLE;
-                fresh.layout = VK_NULL_HANDLE;
-
                 ReloadJob job{};
                 job.name = kv.first;
-                job.record = std::move(fresh);
+                job.record.spec = rec.spec;
                 to_enqueue.push_back(std::move(job));
             }
         }
@@ -144,7 +136,7 @@ void PipelineManager::hotReloadChanged()
     _jobs_cv.notify_all();
 }
 
-void PipelineManager::pumpMainThread()
+void PipelineManager::pumpMainThread(DeletionQueue &retire)
 {
     // Move completed jobs to a local queue so we don't hold the mutex while doing Vulkan work.
     std::deque<ReloadJob> completed;
@@ -169,8 +161,11 @@ void PipelineManager::pumpMainThread()
         }
         else
         {
-            // Replace existing pipeline with the freshly built one.
-            destroyGraphics(it->second);
+            // Earlier submissions can still reference the old handles until this frame's fence signals.
+            retire.push_function([device = _context->getDevice()->device(), old = it->second.handles]() {
+                vkDestroyPipeline(device, old.pipeline, nullptr);
+                vkDestroyPipelineLayout(device, old.layout, nullptr);
+            });
             it->second = std::move(job.record);
             Logger::info("Reloaded graphics pipeline '{}' (async)", job.name);
         }
@@ -198,13 +193,26 @@ void PipelineManager::debugGetGraphics(std::vector<GraphicsPipelineDebugInfo> &o
         info.name = kv.first;
         info.vertexShaderPath = rec.spec.vertexShaderPath;
         info.fragmentShaderPath = rec.spec.fragmentShaderPath;
-        info.valid = (rec.pipeline != VK_NULL_HANDLE) && (rec.layout != VK_NULL_HANDLE);
+        info.valid = (rec.handles.pipeline != VK_NULL_HANDLE) && (rec.handles.layout != VK_NULL_HANDLE);
         out.push_back(std::move(info));
     }
 }
 
 bool PipelineManager::buildGraphics(GraphicsPipelineRecord &rec) const
 {
+    // A write during compilation must trigger another reload.
+    try
+    {
+        if (!rec.spec.vertexShaderPath.empty())
+            rec.vertTime = std::filesystem::last_write_time(rec.spec.vertexShaderPath);
+        if (!rec.spec.fragmentShaderPath.empty())
+            rec.fragTime = std::filesystem::last_write_time(rec.spec.fragmentShaderPath);
+    }
+    catch (const std::exception &)
+    {
+        // ignore timestamp errors
+    }
+
     VkShaderModule vert = VK_NULL_HANDLE;
     VkShaderModule frag = VK_NULL_HANDLE;
 
@@ -232,7 +240,7 @@ bool PipelineManager::buildGraphics(GraphicsPipelineRecord &rec) const
     layoutInfo.pushConstantRangeCount = static_cast<uint32_t>(rec.spec.pushConstants.size());
     layoutInfo.pPushConstantRanges = rec.spec.pushConstants.empty() ? nullptr : rec.spec.pushConstants.data();
 
-    VK_CHECK(vkCreatePipelineLayout(_context->getDevice()->device(), &layoutInfo, nullptr, &rec.layout));
+    VK_CHECK(vkCreatePipelineLayout(_context->getDevice()->device(), &layoutInfo, nullptr, &rec.handles.layout));
 
     PipelineBuilder builder;
     if (vert != VK_NULL_HANDLE || frag != VK_NULL_HANDLE)
@@ -241,33 +249,31 @@ bool PipelineManager::buildGraphics(GraphicsPipelineRecord &rec) const
     }
 
     if (rec.spec.configure) rec.spec.configure(builder);
-    builder._pipelineLayout = rec.layout;
+    std::vector<VkSpecializationMapEntry> entries;
+    for (uint32_t i = 0; i < rec.spec.fragmentConstants.size(); ++i)
+        entries.push_back({i, uint32_t(i * sizeof(uint32_t)), sizeof(uint32_t)});
+    VkSpecializationInfo specialization{};
+    specialization.mapEntryCount = uint32_t(entries.size());
+    specialization.pMapEntries = entries.data();
+    specialization.dataSize = rec.spec.fragmentConstants.size() * sizeof(uint32_t);
+    specialization.pData = rec.spec.fragmentConstants.data();
+    if (!entries.empty())
+        for (auto &stage : builder._shaderStages)
+            if (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT) stage.pSpecializationInfo = &specialization;
+    builder._pipelineLayout = rec.handles.layout;
 
-    rec.pipeline = builder.build_pipeline(_context->getDevice()->device());
+    rec.handles.pipeline = builder.build_pipeline(_context->getDevice()->device());
 
     if (vert != VK_NULL_HANDLE)
         vkDestroyShaderModule(_context->getDevice()->device(), vert, nullptr);
     if (frag != VK_NULL_HANDLE)
         vkDestroyShaderModule(_context->getDevice()->device(), frag, nullptr);
 
-    if (rec.pipeline == VK_NULL_HANDLE)
+    if (rec.handles.pipeline == VK_NULL_HANDLE)
     {
-        vkDestroyPipelineLayout(_context->getDevice()->device(), rec.layout, nullptr);
-        rec.layout = VK_NULL_HANDLE;
+        vkDestroyPipelineLayout(_context->getDevice()->device(), rec.handles.layout, nullptr);
+        rec.handles.layout = VK_NULL_HANDLE;
         return false;
-    }
-
-    // Record timestamps for hot reload
-    try
-    {
-        if (!rec.spec.vertexShaderPath.empty())
-            rec.vertTime = std::filesystem::last_write_time(rec.spec.vertexShaderPath);
-        if (!rec.spec.fragmentShaderPath.empty())
-            rec.fragTime = std::filesystem::last_write_time(rec.spec.fragmentShaderPath);
-    }
-    catch (const std::exception &)
-    {
-        // ignore timestamp errors
     }
 
     return true;
@@ -276,15 +282,15 @@ bool PipelineManager::buildGraphics(GraphicsPipelineRecord &rec) const
 void PipelineManager::destroyGraphics(GraphicsPipelineRecord &rec)
 {
     if (!_context || !_context->getDevice()) return;
-    if (rec.pipeline != VK_NULL_HANDLE)
+    if (rec.handles.pipeline != VK_NULL_HANDLE)
     {
-        vkDestroyPipeline(_context->getDevice()->device(), rec.pipeline, nullptr);
-        rec.pipeline = VK_NULL_HANDLE;
+        vkDestroyPipeline(_context->getDevice()->device(), rec.handles.pipeline, nullptr);
+        rec.handles.pipeline = VK_NULL_HANDLE;
     }
-    if (rec.layout != VK_NULL_HANDLE)
+    if (rec.handles.layout != VK_NULL_HANDLE)
     {
-        vkDestroyPipelineLayout(_context->getDevice()->device(), rec.layout, nullptr);
-        rec.layout = VK_NULL_HANDLE;
+        vkDestroyPipelineLayout(_context->getDevice()->device(), rec.handles.layout, nullptr);
+        rec.handles.layout = VK_NULL_HANDLE;
     }
 }
 
@@ -312,7 +318,6 @@ void PipelineManager::stopWorker()
     {
         std::lock_guard<std::mutex> lock(_jobs_mutex);
         _pending_jobs.clear();
-        _completed_jobs.clear();
         _inflight.clear();
     }
     _jobs_cv.notify_all();
@@ -321,6 +326,11 @@ void PipelineManager::stopWorker()
     {
         _worker.join();
     }
+    for (auto &job : _completed_jobs)
+    {
+        destroyGraphics(job.record);
+    }
+    _completed_jobs.clear();
 }
 
 void PipelineManager::workerLoop()

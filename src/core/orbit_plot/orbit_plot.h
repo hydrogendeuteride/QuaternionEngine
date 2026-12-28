@@ -23,11 +23,12 @@ enum class OrbitPlotLineStyle : uint8_t
 
 struct OrbitPlotVertex
 {
-    glm::vec3 position{0.0f};
-    float dash_coord_px{-1.0f};
+    glm::vec4 clip_position{2.0f, 2.0f, 2.0f, 1.0f};
     glm::vec4 color{1.0f};
+    float dash_coord_px{-1.0f};
+    float padding[3]{0.0f, 0.0f, 0.0f};
 };
-static_assert(sizeof(OrbitPlotVertex) == 32);
+static_assert(sizeof(OrbitPlotVertex) == 48);
 
 class OrbitPlotSystem
 {
@@ -88,6 +89,7 @@ public:
     const Stats &stats() const { return _stats; }
 
     void clear_pending();
+    void commit_pending();
     void clear_all();
     void begin_frame();
 
@@ -105,10 +107,12 @@ public:
     std::span<const LineCommand> active_lines() const;
     LineVertexCounts count_line_vertices() const;
     void write_line_vertices(const WorldVec3 &origin_world,
+                             const glm::mat4 &viewproj,
                              OrbitPlotVertex *dst,
                              uint32_t depth_vertex_count,
                              uint32_t overlay_vertex_count) const;
-    LineVertexLists build_line_vertices(const WorldVec3 &origin_world) const;
+    LineVertexLists build_line_vertices(const WorldVec3 &origin_world,
+                                        const glm::mat4 &viewproj) const;
 
     void record_upload_stats(std::size_t upload_bytes,
                              std::size_t upload_budget_bytes,

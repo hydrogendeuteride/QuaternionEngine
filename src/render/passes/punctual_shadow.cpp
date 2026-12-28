@@ -44,8 +44,8 @@ void PunctualShadowPass::init(EngineContext *context)
     pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
     GraphicsPipelineCreateInfo info{};
-    info.vertexShaderPath = _context->getAssets()->shaderPath("punctual_shadow.vert.spv");
-    info.fragmentShaderPath = _context->getAssets()->shaderPath("punctual_shadow.frag.spv");
+    info.vertexShaderPath = _context->getAssets()->shaderPath("lighting/punctual_shadow.vert.spv");
+    info.fragmentShaderPath = _context->getAssets()->shaderPath("lighting/punctual_shadow.frag.spv");
     info.pushConstants = {pc};
     info.configure = [](PipelineBuilder &b)
     {

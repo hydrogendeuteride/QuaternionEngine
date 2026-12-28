@@ -4,7 +4,7 @@
 
 #include <cmath>
 
-// Authoritative world-space coordinates are stored as double precision.
+// Legacy world-space mirrors and local metre offsets.
 using WorldVec3 = glm::dvec3;
 
 inline glm::vec3 world_to_local(const WorldVec3 &world, const WorldVec3 &origin_world)

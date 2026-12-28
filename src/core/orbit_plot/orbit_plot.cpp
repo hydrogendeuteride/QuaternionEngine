@@ -5,10 +5,98 @@
 
 namespace
 {
+    constexpr double kClipPlaneEpsilon = 1.0e-9;
+    constexpr double kClipDirectionEpsilon = 1.0e-18;
+
+    double clip_plane_distance(const glm::dvec4 &clip, const int plane_index)
+    {
+        switch (plane_index)
+        {
+            case 0: return clip.x + clip.w;
+            case 1: return -clip.x + clip.w;
+            case 2: return clip.y + clip.w;
+            case 3: return -clip.y + clip.w;
+            case 4: return clip.z;
+            case 5: return clip.w - clip.z;
+            default: return 0.0;
+        }
+    }
+
+    bool finite_clip(const glm::dvec4 &clip)
+    {
+        return std::isfinite(clip.x) && std::isfinite(clip.y) &&
+               std::isfinite(clip.z) && std::isfinite(clip.w);
+    }
+
+    bool clip_segment(glm::dvec4 &clip_a, glm::dvec4 &clip_b)
+    {
+        if (!finite_clip(clip_a) || !finite_clip(clip_b))
+        {
+            return false;
+        }
+
+        double t0 = 0.0;
+        double t1 = 1.0;
+        for (int plane_index = 0; plane_index < 6; ++plane_index)
+        {
+            const double d0 = clip_plane_distance(clip_a, plane_index);
+            const double d1 = clip_plane_distance(clip_b, plane_index);
+            const bool a_inside = d0 >= kClipPlaneEpsilon;
+            const bool b_inside = d1 >= kClipPlaneEpsilon;
+            if (a_inside && b_inside)
+            {
+                continue;
+            }
+            if (!a_inside && !b_inside)
+            {
+                return false;
+            }
+
+            const double denominator = d1 - d0;
+            if (!(std::abs(denominator) > kClipDirectionEpsilon) ||
+                !std::isfinite(denominator))
+            {
+                return false;
+            }
+            const double t = std::clamp((kClipPlaneEpsilon - d0) / denominator,
+                                        0.0,
+                                        1.0);
+            if (!a_inside)
+            {
+                t0 = std::max(t0, t);
+            }
+            else
+            {
+                t1 = std::min(t1, t);
+            }
+            if (t0 > t1)
+            {
+                return false;
+            }
+        }
+
+        const glm::dvec4 original_a = clip_a;
+        const glm::dvec4 original_b = clip_b;
+        clip_a = glm::mix(original_a, original_b, t0);
+        clip_b = glm::mix(original_a, original_b, t1);
+        return clip_a.w > 0.0 && clip_b.w > 0.0;
+    }
+
+    glm::vec4 float_clip_position(const glm::dvec4 &clip)
+    {
+        const glm::vec4 out(clip);
+        if (!std::isfinite(out.x) || !std::isfinite(out.y) ||
+            !std::isfinite(out.z) || !std::isfinite(out.w))
+        {
+            return glm::vec4(2.0f, 2.0f, 2.0f, 1.0f);
+        }
+        return out;
+    }
+
     static void push_line(OrbitPlotVertex *dst,
                           uint32_t &vertex_index,
-                          const glm::vec3 &a,
-                          const glm::vec3 &b,
+                          const glm::vec4 &clip_a,
+                          const glm::vec4 &clip_b,
                           const glm::vec4 &color,
                           const OrbitPlotLineStyle style,
                           const float dash_coord_a_px,
@@ -22,12 +110,12 @@ namespace
                 dash_coord_b_px >= 0.0f;
 
         OrbitPlotVertex v0{};
-        v0.position = a;
+        v0.clip_position = clip_a;
         v0.dash_coord_px = dashed ? dash_coord_a_px : -1.0f;
         v0.color = color;
 
         OrbitPlotVertex v1{};
-        v1.position = b;
+        v1.clip_position = clip_b;
         v1.dash_coord_px = dashed ? dash_coord_b_px : -1.0f;
         v1.color = color;
 
@@ -39,6 +127,14 @@ namespace
 void OrbitPlotSystem::clear_pending()
 {
     _pending_lines.clear();
+    _stats.pending_line_count = 0;
+}
+
+void OrbitPlotSystem::commit_pending()
+{
+    _active_lines.swap(_pending_lines);
+    _pending_lines.clear();
+    _stats.active_line_count = static_cast<uint32_t>(_active_lines.size());
     _stats.pending_line_count = 0;
 }
 
@@ -61,10 +157,10 @@ void OrbitPlotSystem::clear_all()
 
 void OrbitPlotSystem::begin_frame()
 {
-    _active_lines.swap(_pending_lines);
-    _pending_lines.clear();
-    _stats.active_line_count = static_cast<uint32_t>(_active_lines.size());
-    _stats.pending_line_count = 0;
+    if (!_pending_lines.empty())
+    {
+        commit_pending();
+    }
     _stats.depth_segment_count = 0;
     _stats.overlay_segment_count = 0;
     _stats.upload_bytes_last_frame = 0;
@@ -161,6 +257,7 @@ OrbitPlotSystem::LineVertexCounts OrbitPlotSystem::count_line_vertices() const
 }
 
 void OrbitPlotSystem::write_line_vertices(const WorldVec3 &origin_world,
+                                          const glm::mat4 &viewproj,
                                           OrbitPlotVertex *dst,
                                           const uint32_t depth_vertex_count,
                                           const uint32_t overlay_vertex_count) const
@@ -174,6 +271,7 @@ void OrbitPlotSystem::write_line_vertices(const WorldVec3 &origin_world,
     OrbitPlotVertex *const overlay_dst = dst + depth_vertex_count;
     uint32_t depth_write_index = 0;
     uint32_t overlay_write_index = 0;
+    const glm::dmat4 viewproj_d(viewproj);
 
     for (const LineCommand &cmd : _active_lines)
     {
@@ -192,20 +290,28 @@ void OrbitPlotSystem::write_line_vertices(const WorldVec3 &origin_world,
             continue;
         }
 
-        const glm::vec3 a = world_to_local(cmd.a_world, origin_world);
-        const glm::vec3 b = world_to_local(cmd.b_world, origin_world);
+        glm::dvec4 clip_a = viewproj_d * glm::dvec4(world_to_local_d(cmd.a_world, origin_world), 1.0);
+        glm::dvec4 clip_b = viewproj_d * glm::dvec4(world_to_local_d(cmd.b_world, origin_world), 1.0);
+        const bool visible = clip_segment(clip_a, clip_b);
+        const glm::vec4 a = visible ? float_clip_position(clip_a)
+                                    : glm::vec4(2.0f, 2.0f, 2.0f, 1.0f);
+        const glm::vec4 b = visible ? float_clip_position(clip_b)
+                                    : glm::vec4(2.0f, 2.0f, 2.0f, 1.0f);
+        const glm::vec4 color = visible ? cmd.color : glm::vec4(0.0f);
         push_line(bucket_dst,
                   *bucket_write_index,
                   a,
                   b,
-                  cmd.color,
+                  color,
                   cmd.style,
                   cmd.dash_coord_a_px,
                   cmd.dash_coord_b_px);
     }
 }
 
-OrbitPlotSystem::LineVertexLists OrbitPlotSystem::build_line_vertices(const WorldVec3 &origin_world) const
+OrbitPlotSystem::LineVertexLists OrbitPlotSystem::build_line_vertices(
+        const WorldVec3 &origin_world,
+        const glm::mat4 &viewproj) const
 {
     LineVertexLists out{};
     if (!_settings.enabled || _active_lines.empty())
@@ -221,6 +327,7 @@ OrbitPlotSystem::LineVertexLists OrbitPlotSystem::build_line_vertices(const Worl
     if (!out.vertices.empty())
     {
         write_line_vertices(origin_world,
+                            viewproj,
                             out.vertices.data(),
                             out.depth_vertex_count,
                             out.overlay_vertex_count);

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <glm/vec2.hpp>
 #include <string>
+#include <string_view>
 
 #include "scene/vk_loader.h"
 #include "physics/physics_body.h"
@@ -54,6 +55,7 @@ struct RenderObject
     // Optional owning glTF scene and node for this draw (null for procedural/dynamic meshes).
     LoadedGLTF *sourceScene = nullptr;
     Node *sourceNode = nullptr;
+    std::optional<glm::vec3> planet_center_local;
 };
 
 enum class DecalShape : uint8_t
@@ -80,7 +82,23 @@ struct OceanRenderObject
     RenderObject surface{};
     glm::vec3 body_center_local{0.0f, 0.0f, 0.0f};
     float sea_level_radius = 1.0f;
-    float shell_offset = 0.0f;
+    uint32_t bathymetry_handle = UINT32_MAX;
+};
+
+struct CloudDeckDraw
+{
+    glm::vec4 center_radius;
+    glm::quat rotation;
+    float polar_scale;
+    float opacity;
+    uint32_t object_id;
+    std::array<uint32_t, 6> faces;
+};
+
+struct PlanetPoint
+{
+    glm::vec3 ndc{};
+    glm::vec3 color{};
 };
 
 struct DrawContext
@@ -90,6 +108,8 @@ struct DrawContext
     std::vector<RenderObject> TransparentSurfaces;
     std::vector<RenderObject> MeshVfxSurfaces;
     std::vector<DecalDraw> Decals;
+    std::vector<PlanetPoint> PlanetPoints;
+    std::vector<CloudDeckDraw> CloudDecks;
     // Monotonic counter used to assign stable per-frame object IDs.
     uint32_t nextID = 1;
     // Optional per-instance glTF node local overrides (additive layer in local space).
@@ -109,6 +129,9 @@ public:
     void cleanup();
 
     void update_scene();
+#if VKR_PLANET
+    void addInspectionLight(float exposure);
+#endif
 
     Camera &getMainCamera() { return mainCamera; }
     const Camera &getMainCamera() const { return mainCamera; }
@@ -116,6 +139,7 @@ public:
     const CameraRig &getCameraRig() const { return cameraRig; }
 
     WorldVec3 get_world_origin() const;
+    const StellarPosition &render_origin() const { return _render_origin; }
     glm::vec3 get_camera_local_position() const { return _camera_position_local; }
 
     // Ray-pick against current DrawContext using per-surface Bounds.
@@ -143,9 +167,11 @@ public:
 
     const GPUSceneData &getSceneData() const { return sceneData; }
 
-    // Sunlight (directional light) access
+    // Sunlight access
     void setSunlightDirection(const glm::vec3& dir);
     glm::vec3 getSunlightDirection() const;
+    void setSunlightBody(std::string_view name) { _sunlight_body = name; }
+    std::string_view getSunlightBody() const { return _sunlight_body; }
     void setSunlightColor(const glm::vec3& color, float intensity);
     glm::vec3 getSunlightColor() const;
     float getSunlightIntensity() const;
@@ -158,7 +184,7 @@ public:
     struct MeshInstance
     {
         std::shared_ptr<MeshAsset> mesh;
-        WorldVec3 translation_world{0.0, 0.0, 0.0};
+        StellarPosition position{};
         glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
         glm::vec3 scale{1.0f, 1.0f, 1.0f};
         std::optional<BoundsType> boundsTypeOverride;
@@ -171,6 +197,7 @@ public:
     bool setMeshInstanceTransform(const std::string &name, const glm::mat4 &transform);
     bool getMeshInstanceTransformLocal(const std::string &name, glm::mat4 &outTransformLocal) const;
     bool setMeshInstanceTransformLocal(const std::string &name, const glm::mat4 &transformLocal);
+    const MeshInstance *findMeshInstance(const std::string &name) const;
     bool getMeshInstanceTRSWorld(const std::string &name, WorldVec3 &outTranslationWorld, glm::quat &outRotation, glm::vec3 &outScale) const;
     bool setMeshInstanceTRSWorld(const std::string &name, const WorldVec3 &translationWorld, const glm::quat &rotation, const glm::vec3 &scale);
     bool setMeshInstanceMaterial(const std::string &name, std::shared_ptr<GLTFMaterial> material);
@@ -184,6 +211,11 @@ public:
                                     const WorldVec3 &translationWorld,
                                     const glm::quat &rotation,
                                     const glm::vec3 &scale);
+    bool setDynamicInstanceVisualTransform(const std::string &name, const glm::mat4 &transform);
+    bool setDynamicInstanceVisualTRSWorld(const std::string &name,
+                                          const StellarPosition &position,
+                                          const glm::quat &rotation,
+                                          const glm::vec3 &scale);
     bool removeDynamicInstance(const std::string &name);
 
     struct DecalInstance
@@ -210,8 +242,10 @@ public:
     struct GLTFInstance
     {
         std::shared_ptr<LoadedGLTF> scene;
-        WorldVec3 translation_world{0.0, 0.0, 0.0};
+        bool visible = true;
+        StellarPosition position{};
         glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+        glm::quat visual_rotation{1.0f, 0.0f, 0.0f, 0.0f};
         glm::vec3 scale{1.0f, 1.0f, 1.0f};
         LoadedGLTF::AnimationState animation;
         // Per-instance local-space pose offsets for nodes in this glTF scene.
@@ -223,12 +257,16 @@ public:
     void addGLTFInstance(const std::string &name, std::shared_ptr<LoadedGLTF> scene,
                          const glm::mat4 &transform = glm::mat4(1.f));
     bool removeGLTFInstance(const std::string &name);
+    bool setGLTFInstanceVisible(const std::string &name, bool visible);
     bool getGLTFInstanceTransform(const std::string &name, glm::mat4 &outTransform);
-    bool setGLTFInstanceTransform(const std::string &name, const glm::mat4 &transform);
+    bool setGLTFInstanceTransform(const std::string &name, const glm::mat4 &transform,
+                                  bool syncPhysicsBody = true);
     bool getGLTFInstanceTransformLocal(const std::string &name, glm::mat4 &outTransformLocal) const;
     bool setGLTFInstanceTransformLocal(const std::string &name, const glm::mat4 &transformLocal);
+    const GLTFInstance *findGLTFInstance(const std::string &name) const;
     bool getGLTFInstanceTRSWorld(const std::string &name, WorldVec3 &outTranslationWorld, glm::quat &outRotation, glm::vec3 &outScale) const;
-    bool setGLTFInstanceTRSWorld(const std::string &name, const WorldVec3 &translationWorld, const glm::quat &rotation, const glm::vec3 &scale);
+    bool setGLTFInstanceTRSWorld(const std::string &name, const WorldVec3 &translationWorld, const glm::quat &rotation, const glm::vec3 &scale, bool syncPhysicsBody = true);
+    bool setGLTFInstanceVisualRotation(const std::string &name, const glm::quat &rotation);
     void clearGLTFInstances();
     // Per-instance glTF node pose overrides (local-space, layered on top of animation/base TRS).
     // 'offset' is post-multiplied onto the node's localTransform for this instance only.
@@ -253,13 +291,13 @@ public:
                                                glm::mat4 &outWorldTransformLocal) const;
     bool getGLTFInstanceNodeWorldTransformLocal(const std::string &instanceName,
                                                const std::string &nodeName,
-                                               const WorldVec3 &origin_world,
+                                               const StellarPosition &origin_world,
                                                glm::mat4 &outWorldTransformLocal) const;
     glm::mat4 getGLTFInstanceNodeWorldTransformLocal(const std::string &instanceName,
                                                      const std::string &nodeName) const;
     glm::mat4 getGLTFInstanceNodeWorldTransformLocal(const std::string &instanceName,
                                                      const std::string &nodeName,
-                                                     const WorldVec3 &origin_world) const;
+                                                     const StellarPosition &origin_world) const;
 
     // Animation control helpers (glTF)
     // Note: a LoadedGLTF may be shared by multiple instances; changing
@@ -326,7 +364,20 @@ public:
 
     const PickingDebug &getPickingDebug() const { return pickingDebug; }
 
+    // Camera and picking only need the world-space bounds of a procedural body.
+    struct PlanetBounds
+    {
+        WorldVec3 center_world;
+        double radius_m;
+        bool terrain;
+    };
+
+#if VKR_PLANET
     PlanetSystem *get_planet_system() const { return _planetSystem.get(); }
+    std::optional<PlanetBounds> planet_bounds(std::string_view name) const;
+#else
+    std::optional<PlanetBounds> planet_bounds(std::string_view) const { return std::nullopt; }
+#endif
 
     // Returns the LoadedGLTF scene for a named GLTF instance, or nullptr if not found.
     std::shared_ptr<LoadedGLTF> getGLTFInstanceScene(const std::string &instanceName) const;
@@ -417,6 +468,9 @@ private:
     Camera mainCamera = {};
     CameraRig cameraRig{};
     GPUSceneData sceneData = {};
+    glm::vec3 _sunlight_direction{0.0f, -1.0f, 0.0f};
+    glm::vec4 _sunlight_color{1.0f, 1.0f, 1.0f, 3.0f};
+    std::string _sunlight_body;
     DrawContext mainDrawContext;
     std::vector<PointLight> pointLights;
     std::vector<SpotLight> spotLights;
@@ -434,7 +488,11 @@ private:
     // GPU resources that might still be in-flight.
     std::vector<std::shared_ptr<LoadedGLTF>> pendingGLTFRelease;
 
+#if VKR_PLANET
     std::unique_ptr<PlanetSystem> _planetSystem;
+    bool planet_in_cascades() const;
+    void update_planet_light(glm::vec3 &direction);
+#endif
 
     PickingDebug pickingDebug{};
 
@@ -475,6 +533,12 @@ private:
         uint32_t spot_count = 0;
     };
 
+    struct PlanetShadowSummary
+    {
+        uint32_t occluder_count = 0;
+        uint32_t ring_count = 0;
+    };
+
     void destroyColliderSyncEntry(ColliderSyncEntry &entry);
     void destroyDynamicRootColliderBodyEntry(DynamicRootColliderBodyEntry &entry);
     void syncDynamicRootColliderBodies();
@@ -492,12 +556,16 @@ private:
     void resetMainDrawContext();
     float updateFrameTiming();
     void recenterFloatingOriginIfNeeded();
+    StellarPosition _render_origin{};
     void emitDynamicGLTFInstances(const WorldVec3 &origin_world, float dt);
     void emitDynamicMeshInstances(const WorldVec3 &origin_world);
     void emitDynamicDecals(const WorldVec3 &origin_world);
     void updateViewProjectionData();
+    void updateSunlight(const WorldVec3 &origin_world);
     void updateDirectionalShadowData();
     void updateRayTracingSceneData(const WorldVec3 &origin_world);
     PunctualLightSummary updatePunctualLightData(const WorldVec3 &origin_world);
-    uint32_t updatePlanetOccluders(const WorldVec3 &origin_world);
+#if VKR_PLANET
+    PlanetShadowSummary updatePlanets(const WorldVec3 &origin_world);
+#endif
 };

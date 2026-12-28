@@ -1,6 +1,7 @@
 #pragma once
 
 class VulkanEngine;
+class EngineContext;
 
 namespace vk_engine::debug_ui
 {
@@ -16,6 +17,8 @@ namespace vk_engine::debug_ui
     void ui_render_graph(VulkanEngine *eng);
     void ui_pipelines(VulkanEngine *eng);
     void ui_postfx(VulkanEngine *eng);
+    void ui_effects(EngineContext *ctx);
+    void ui_atmosphere(EngineContext *ctx);
     void ui_scene_editor(VulkanEngine *eng);
     void ui_lights(VulkanEngine *eng);
     void ui_picking_gizmo(VulkanEngine *eng);

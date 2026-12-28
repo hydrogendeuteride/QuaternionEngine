@@ -113,6 +113,23 @@ namespace Physics
 
         virtual glm::vec3 get_angular_velocity(BodyId id) const = 0;
 
+        // Diagonal of the body's local inertia tensor for a unit total mass
+        // (geometry only; scale by the actual mass to get kg·m²). Returns zero
+        // for backends or bodies that do not provide mass properties.
+        virtual glm::vec3 get_unit_inertia(BodyId id) const
+        {
+            (void) id;
+            return glm::vec3(0.0f);
+        }
+
+        virtual bool get_mass_properties(BodyId id,
+                                         MassProperties &out) const
+        {
+            (void) id;
+            out = {};
+            return false;
+        }
+
         virtual uint64_t get_user_data(BodyId id) const = 0;
 
         // ========================================================================
@@ -128,6 +145,23 @@ namespace Physics
         virtual void set_linear_velocity(BodyId id, const glm::vec3 &velocity) = 0;
 
         virtual void set_angular_velocity(BodyId id, const glm::vec3 &velocity) = 0;
+
+        // Runtime mass override; recomputes the inertia tensor from the body
+        // shape scaled to the new mass. Returns false for unsupported backends.
+        virtual bool set_mass(BodyId id, float mass)
+        {
+            (void) id;
+            (void) mass;
+            return false;
+        }
+
+        virtual bool set_mass_properties(BodyId id,
+                                         const MassProperties &properties)
+        {
+            (void) id;
+            (void) properties;
+            return false;
+        }
 
         virtual void set_user_data(BodyId id, uint64_t user_data) = 0;
 

@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "input_structures.glsl"
+#include "atmosphere/include/body_frame.glsl"
 
 layout(location = 0) in vec2 inUV;
 layout(location = 1) in vec3 inWorldRay;
@@ -14,14 +15,54 @@ layout(set = 1, binding = 0) uniform sampler2D cloudLightingCurrentTex;
 layout(set = 1, binding = 1) uniform sampler2D cloudSegmentCurrentTex;
 layout(set = 1, binding = 2) uniform sampler2D cloudLightingHistoryTex;
 layout(set = 1, binding = 3) uniform sampler2D cloudSegmentHistoryTex;
+layout(set = 1, binding = 4) uniform sampler2D cloudDepthCurrentTex;
 
 layout(push_constant) uniform CloudTemporalPush
 {
     mat4 previous_view_proj;
-    vec4 origin_delta_blend;
-    vec4 viewport_params;
+    vec4 previous_center_blend;
+    vec4 previous_body_to_world;
+    vec4 planet_center_radius;
+    vec4 cloud_motion; // x: wind speed, y: wind angle
     ivec4 misc;
+    vec4 body_to_world;
+    vec4 body_shape; // xyz: unit pole, w: polar / equatorial radius
 } pc;
+
+#include "atmosphere/include/body_shape.glsl"
+
+void build_cloud_frame(vec3 dir, out vec3 east, out vec3 north)
+{
+    vec3 refAxis = mix(vec3(0.0, 1.0, 0.0),
+                       vec3(1.0, 0.0, 0.0),
+                       step(0.999, abs(dir.y)));
+    east = normalize(cross(refAxis, dir));
+    north = cross(dir, east);
+}
+
+vec3 reproject_cloud(vec3 midpoint)
+{
+    vec3 radial = midpoint - pc.planet_center_radius.xyz;
+    float radius = length(radial);
+    float deltaTime = clamp(sceneData.timeParams.y, 0.0, 0.25);
+    if (radius <= 1.0)
+    {
+        return pc.previous_center_blend.xyz + radial;
+    }
+
+    vec3 dir = world_to_body(pc.body_to_world, radial / radius);
+    if (abs(pc.cloud_motion.x) > 1e-4 && deltaTime > 0.0)
+    {
+        vec3 east;
+        vec3 north;
+        build_cloud_frame(dir, east, north);
+        vec2 heading = vec2(cos(pc.cloud_motion.y), sin(pc.cloud_motion.y));
+        vec3 tangent = east * heading.x + north * heading.y;
+        float arc = pc.cloud_motion.x * deltaTime / radius;
+        dir = dir * cos(arc) + tangent * sin(arc);
+    }
+    return pc.previous_center_blend.xyz + body_to_world(pc.previous_body_to_world, dir) * radius;
+}
 
 bool segment_valid(vec2 segment)
 {
@@ -88,10 +129,14 @@ void main()
         return;
     }
 
-    vec3 rd = normalize(inWorldRay);
-    float midT = segment_weighted_midpoint(currentSegment);
-    vec3 currentMidpoint = inCamLocal + rd * midT;
-    vec3 previousMidpoint = currentMidpoint + pc.origin_delta_blend.xyz;
+    // Segments are distances in the body's sphere space; reproject the real point.
+    vec3 center = pc.planet_center_radius.xyz;
+    vec3 rd = normalize(shape_to_sphere(inWorldRay));
+    float midT = texture(cloudDepthCurrentTex, inUV).r;
+    if (midT <= 0.0) midT = segment_weighted_midpoint(currentSegment);
+    vec3 sphereCamera = center + shape_to_sphere(inCamLocal - center);
+    vec3 currentMidpoint = center + shape_to_real(sphereCamera + rd * midT - center);
+    vec3 previousMidpoint = reproject_cloud(currentMidpoint);
 
     vec4 prevClip = pc.previous_view_proj * vec4(previousMidpoint, 1.0);
     if (prevClip.w <= 1e-5)
@@ -119,7 +164,7 @@ void main()
         return;
     }
 
-    ivec2 texel = ivec2(gl_FragCoord.xy) - ivec2(1);
+    ivec2 texel = ivec2(gl_FragCoord.xy);
     ivec2 size = textureSize(cloudLightingCurrentTex, 0);
     vec4 neighborhoodMin = vec4(1e20);
     vec4 neighborhoodMax = vec4(-1e20);
@@ -135,7 +180,14 @@ void main()
     }
 
     vec4 clampedHistory = clamp(historyLighting, neighborhoodMin, neighborhoodMax);
-    float blend = clamp(pc.origin_delta_blend.w, 0.0, 0.98);
+    float currentLuma = dot(currentLighting.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float historyLuma = dot(historyLighting.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float transmittanceDelta = abs(currentLighting.a - historyLighting.a);
+    float relativeLumaDelta = abs(currentLuma - historyLuma) /
+                              max(max(currentLuma, historyLuma), 0.05);
+    float reactive = max(smoothstep(0.025, 0.18, transmittanceDelta),
+                         smoothstep(0.15, 0.60, relativeLumaDelta));
+    float blend = clamp(pc.previous_center_blend.w, 0.0, 0.98) * (1.0 - reactive);
     outCloudLighting = mix(currentLighting, clampedHistory, blend);
     outCloudSegment = currentSegment;
 }

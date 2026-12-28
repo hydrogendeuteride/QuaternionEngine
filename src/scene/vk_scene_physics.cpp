@@ -129,7 +129,7 @@ namespace
             for (const Physics::CompoundShapeChild &child : compound.children)
             {
                 const glm::mat4 child_local = make_trs_matrix(child.position, child.rotation, glm::vec3(1.0f));
-                const glm::mat4 combined = owner_world * child_local;
+                const glm::mat4 combined = glm::mat4_cast(inst.visual_rotation) * owner_world * child_local;
 
                 glm::vec3 t{0.0f};
                 glm::quat r{1.0f, 0.0f, 0.0f, 0.0f};
@@ -215,8 +215,8 @@ size_t SceneManager::enableColliderSync(const std::string &instanceName,
     entry.layer = layer;
     entry.user_data = user_data;
 
-    const WorldVec3 physics_origin_world =
-        (_context && _context->physics_context) ? _context->physics_context->origin_world() : WorldVec3{0.0, 0.0, 0.0};
+    const auto physics_origin_world =
+        (_context && _context->physics_context) ? _context->physics_context->origin() : StellarPosition{};
 
     size_t created = 0;
     for (const auto &[nodeName, compound] : compounds)
@@ -334,8 +334,8 @@ void SceneManager::syncColliders()
             continue;
         }
 
-        const WorldVec3 physics_origin_world =
-            (_context && _context->physics_context) ? _context->physics_context->origin_world() : WorldVec3{0.0, 0.0, 0.0};
+        const auto physics_origin_world =
+            (_context && _context->physics_context) ? _context->physics_context->origin() : StellarPosition{};
 
         auto instIt = dynamicGLTFInstances.find(instanceName);
         if (instIt == dynamicGLTFInstances.end())
@@ -464,12 +464,12 @@ Physics::BodyId SceneManager::createDynamicRootColliderBodyForInstance(const std
         *out_center_of_mass_local = center_of_mass_local;
     }
 
-    const WorldVec3 physics_origin_world =
-        (_context && _context->physics_context) ? _context->physics_context->origin_world() : WorldVec3{0.0, 0.0, 0.0};
+    const auto physics_origin_world =
+        (_context && _context->physics_context) ? _context->physics_context->origin() : StellarPosition{};
 
     Physics::BodySettings settings{};
     settings.shape = Physics::CollisionShape::Compound(std::move(scaled));
-    settings.position = world_to_local_d(inst.translation_world, physics_origin_world);
+    settings.position = inst.position.relative_to(physics_origin_world);
     settings.rotation = glm::normalize(inst.rotation);
     settings.motion_type = Physics::MotionType::Dynamic;
     settings.layer = layer;
@@ -733,11 +733,11 @@ bool SceneManager::rebuildDynamicRootColliderBody(const std::string &instanceNam
 
         if (!preserve_instance_transform)
         {
-            const WorldVec3 physics_origin_world =
-                (_context && _context->physics_context) ? _context->physics_context->origin_world() : WorldVec3{0.0, 0.0, 0.0};
+            const auto physics_origin_world =
+                (_context && _context->physics_context) ? _context->physics_context->origin() : StellarPosition{};
 
             inst.rotation = glm::normalize(entry.world->get_rotation(entry.body));
-            inst.translation_world = local_to_world_d(entry.world->get_position(entry.body), physics_origin_world);
+            inst.position = physics_origin_world.translated(entry.world->get_position(entry.body));
         }
 
         entry.world->destroy_body(entry.body);
@@ -792,25 +792,26 @@ void SceneManager::syncDynamicRootColliderBodies()
             continue;
         }
 
-        const WorldVec3 physics_origin_world =
-            (_context && _context->physics_context) ? _context->physics_context->origin_world() : WorldVec3{0.0, 0.0, 0.0};
+        const auto physics_origin_world =
+            (_context && _context->physics_context) ? _context->physics_context->origin() : StellarPosition{};
 
         inst_it->second.rotation = glm::normalize(entry.world->get_rotation(entry.body));
-        inst_it->second.translation_world = local_to_world_d(entry.world->get_position(entry.body), physics_origin_world);
+        inst_it->second.position = physics_origin_world.translated(entry.world->get_position(entry.body));
         inst_it->second.scale = entry.scale;
 
         if (debug_dynamic_root_logs < 12)
         {
             const glm::dvec3 pos_local = entry.world->get_position(entry.body);
+            const WorldVec3 world_pos = inst_it->second.position.rounded();
             Logger::info("[SceneManager] syncDynamicRootColliderBodies '{}' body={} localPos=({}, {}, {}) worldPos=({}, {}, {}) scale=({}, {}, {})",
                          instanceName,
                          entry.body.value,
                          pos_local.x,
                          pos_local.y,
                          pos_local.z,
-                         inst_it->second.translation_world.x,
-                         inst_it->second.translation_world.y,
-                         inst_it->second.translation_world.z,
+                         world_pos.x,
+                         world_pos.y,
+                         world_pos.z,
                          inst_it->second.scale.x,
                          inst_it->second.scale.y,
                          inst_it->second.scale.z);

@@ -1,4 +1,5 @@
 #include "hover_outline.h"
+#include "post_pipeline.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -15,7 +16,6 @@
 #include "core/pipeline/sampler.h"
 #include "render/graph/graph.h"
 #include "render/pipelines.h"
-#include "scene/planet/planet_system.h"
 #include "scene/vk_scene.h"
 
 namespace
@@ -36,8 +36,7 @@ namespace
             return false;
         }
 
-        PlanetSystem *planets = context->scene->get_planet_system();
-        return planets && planets->find_body_by_name(owner_name) != nullptr;
+        return context->scene->planet_bounds(owner_name).has_value();
     }
 
     bool is_supported_hover_owner(RenderObject::OwnerType owner_type)
@@ -140,6 +139,27 @@ namespace
         return false;
     }
 
+    bool picks_share_outline_target(const PickingSystem::PickInfo &a, const PickingSystem::PickInfo &b)
+    {
+        if (!a.valid || !b.valid || a.kind != b.kind || a.kind != PickingSystem::PickInfo::Kind::SceneObject)
+        {
+            return false;
+        }
+
+        if (a.ownerType != b.ownerType || a.ownerName.empty() || b.ownerName.empty() ||
+            a.ownerName != b.ownerName)
+        {
+            return false;
+        }
+
+        if (!a.objectName.empty() && !b.objectName.empty())
+        {
+            return a.objectName == b.objectName;
+        }
+
+        return true;
+    }
+
     HoverOutlinePass::TargetMode resolve_channel_target_mode(const PickingSystem::PickInfo &pick,
                                                              const HoverOutlinePass::ChannelSettings &channel)
     {
@@ -216,8 +236,8 @@ void HoverOutlinePass::init(EngineContext *context)
     mask_pcr.size = sizeof(GPUDrawPushConstants);
 
     GraphicsPipelineCreateInfo mask_info{};
-    mask_info.vertexShaderPath = _context->getAssets()->shaderPath("mesh.vert.spv");
-    mask_info.fragmentShaderPath = _context->getAssets()->shaderPath("hover_outline_mask.frag.spv");
+    mask_info.vertexShaderPath = _context->getAssets()->shaderPath("materials/mesh.vert.spv");
+    mask_info.fragmentShaderPath = _context->getAssets()->shaderPath("effects/hover_outline_mask.frag.spv");
     mask_info.setLayouts = {
         _context->getDescriptorLayouts()->gpuSceneDataLayout(),
         _context->pbrMaterialLayout,
@@ -245,8 +265,8 @@ void HoverOutlinePass::init(EngineContext *context)
     blur_pcr.size = sizeof(BlurPush);
 
     GraphicsPipelineCreateInfo blur_info{};
-    blur_info.vertexShaderPath = _context->getAssets()->shaderPath("fullscreen.vert.spv");
-    blur_info.fragmentShaderPath = _context->getAssets()->shaderPath("hover_outline_blur.frag.spv");
+    blur_info.vertexShaderPath = _context->getAssets()->shaderPath("common/fullscreen.vert.spv");
+    blur_info.fragmentShaderPath = _context->getAssets()->shaderPath("effects/hover_outline_blur.frag.spv");
     blur_info.setLayouts = {_singleImageLayout};
     blur_info.pushConstants = {blur_pcr};
     blur_info.configure = [](PipelineBuilder &b)
@@ -267,8 +287,8 @@ void HoverOutlinePass::init(EngineContext *context)
     composite_pcr.size = sizeof(CompositePush);
 
     GraphicsPipelineCreateInfo composite_info{};
-    composite_info.vertexShaderPath = _context->getAssets()->shaderPath("fullscreen.vert.spv");
-    composite_info.fragmentShaderPath = _context->getAssets()->shaderPath("hover_outline_composite.frag.spv");
+    composite_info.vertexShaderPath = _context->getAssets()->shaderPath("common/fullscreen.vert.spv");
+    composite_info.fragmentShaderPath = _context->getAssets()->shaderPath("effects/hover_outline_composite.frag.spv");
     composite_info.setLayouts = {
         _singleImageLayout,
         _singleImageLayout,
@@ -277,19 +297,7 @@ void HoverOutlinePass::init(EngineContext *context)
         _singleImageLayout,
     };
     composite_info.pushConstants = {composite_pcr};
-    composite_info.configure = [this](PipelineBuilder &b)
-    {
-        b.set_input_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-        b.set_polygon_mode(VK_POLYGON_MODE_FILL);
-        b.set_cull_mode(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE);
-        b.set_multisampling_none();
-        b.disable_depthtest();
-        b.disable_blending();
-        if (_context && _context->getSwapchain())
-        {
-            b.set_color_attachment_format(_context->getSwapchain()->swapchainImageFormat());
-        }
-    };
+    composite_info.configure = vkutil::fullscreen_config(SwapchainManager::hdr_format);
     _context->pipelines->createGraphicsPipeline("hover_outline.composite", composite_info);
 }
 
@@ -319,17 +327,57 @@ RGImageHandle HoverOutlinePass::register_graph(RenderGraph *graph, RGImageHandle
     PickingSystem &picking = *_context->picking;
     const DrawContext &draw_context = _context->getMainDrawContext();
     const PickingSystem::PickInfo &hover_pick = picking.hover_pick();
+    const bool projected_selection = picking.selection_projection_active();
+    const std::vector<PickingSystem::PickInfo> &selection_projection = picking.selection_projection();
     const PickingSystem::PickInfo &selection_pick = picking.last_pick();
 
-    const bool hover_suppressed = _settings.suppress_hover_when_selected && selection_pick.valid;
+    bool hover_suppressed = false;
+    if (_settings.suppress_hover_when_selected)
+    {
+        if (projected_selection)
+        {
+            hover_suppressed = std::any_of(selection_projection.begin(),
+                                           selection_projection.end(),
+                                           [&](const PickingSystem::PickInfo &pick) {
+                                               return picks_share_outline_target(hover_pick, pick);
+                                           });
+        }
+        else
+        {
+            hover_suppressed = picks_share_outline_target(hover_pick, selection_pick);
+        }
+    }
     const std::vector<const RenderObject *> hover_draws =
         (_settings.hover.enabled && !hover_suppressed)
             ? collect_outline_draws(_context, draw_context, picking, hover_pick, _settings.hover)
             : std::vector<const RenderObject *>{};
-    const std::vector<const RenderObject *> selection_draws =
-        _settings.selection.enabled
-            ? collect_outline_draws(_context, draw_context, picking, selection_pick, _settings.selection)
-            : std::vector<const RenderObject *>{};
+    std::vector<const RenderObject *> selection_draws{};
+    if (_settings.selection.enabled)
+    {
+        if (projected_selection)
+        {
+            for (const PickingSystem::PickInfo &pick : selection_projection)
+            {
+                const std::vector<const RenderObject *> draws =
+                    collect_outline_draws(_context, draw_context, picking, pick, _settings.selection);
+                selection_draws.insert(selection_draws.end(), draws.begin(), draws.end());
+            }
+        }
+        else
+        {
+            selection_draws = collect_outline_draws(_context,
+                                                     draw_context,
+                                                     picking,
+                                                     selection_pick,
+                                                     _settings.selection);
+            for (const PickingSystem::PickInfo &drag_pick : picking.drag_selection())
+            {
+                const std::vector<const RenderObject *> drag_draws =
+                    collect_outline_draws(_context, draw_context, picking, drag_pick, _settings.selection);
+                selection_draws.insert(selection_draws.end(), drag_draws.begin(), drag_draws.end());
+            }
+        }
+    }
 
     if (hover_draws.empty() && selection_draws.empty())
     {
@@ -349,8 +397,8 @@ RGImageHandle HoverOutlinePass::register_graph(RenderGraph *graph, RGImageHandle
     blur_desc.extent = blur_extent;
 
     RGImageDesc ldr_desc{};
-    ldr_desc.name = "ldr.hover_outline";
-    ldr_desc.format = _context->getSwapchain()->swapchainImageFormat();
+    ldr_desc.name = "linear.hover_outline";
+    ldr_desc.format = SwapchainManager::hdr_format;
     ldr_desc.extent = draw_extent;
     ldr_desc.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                      VK_IMAGE_USAGE_SAMPLED_BIT |

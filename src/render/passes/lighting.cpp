@@ -45,6 +45,7 @@ void LightingPass::init(EngineContext *context)
         builder.add_binding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         builder.add_binding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         builder.add_binding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         _gBufferInputDescriptorLayout = builder.build(
             _context->getDevice()->device(), VK_SHADER_STAGE_FRAGMENT_BIT,
             nullptr, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
@@ -93,8 +94,9 @@ void LightingPass::init(EngineContext *context)
     };
 
     GraphicsPipelineCreateInfo baseInfo{};
-    baseInfo.vertexShaderPath = _context->getAssets()->shaderPath("fullscreen.vert.spv");
+    baseInfo.vertexShaderPath = _context->getAssets()->shaderPath("common/fullscreen.vert.spv");
     baseInfo.setLayouts.assign(std::begin(layouts), std::end(layouts));
+    baseInfo.pushConstants = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(CloudShadowData)}};
     baseInfo.configure = [this](PipelineBuilder &b) {
         b.set_input_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
         b.set_polygon_mode(VK_POLYGON_MODE_FILL);
@@ -107,7 +109,7 @@ void LightingPass::init(EngineContext *context)
 
     // Non-RT variant (no TLAS required)
     auto infoNoRT = baseInfo;
-    infoNoRT.fragmentShaderPath = _context->getAssets()->shaderPath("deferred_lighting_nort.frag.spv");
+    infoNoRT.fragmentShaderPath = _context->getAssets()->shaderPath("lighting/deferred_lighting_nort.frag.spv");
     _context->pipelines->createGraphicsPipeline("deferred_lighting.nort", infoNoRT);
 
 	    // RT variant (requires GL_EXT_ray_query and TLAS bound at set=0,binding=1)
@@ -122,7 +124,7 @@ void LightingPass::init(EngineContext *context)
 	    {
 	        _rtPipelineCreateAttempted = true;
 	        auto infoRT = baseInfo;
-	        infoRT.fragmentShaderPath = _context->getAssets()->shaderPath("deferred_lighting.frag.spv");
+	        infoRT.fragmentShaderPath = _context->getAssets()->shaderPath("lighting/deferred_lighting.frag.spv");
 	        _context->pipelines->createGraphicsPipeline("deferred_lighting.rt", infoRT);
 
 	    }
@@ -134,7 +136,7 @@ void LightingPass::init(EngineContext *context)
 	        }
 	        else
 	        {
-	            Logger::info("[LightingPass] RT pipeline deferred (shadow mode = Clipmap only).");
+	            Logger::info("[LightingPass] RT pipeline deferred (shadow mode = CSM only).");
 	        }
 
 	    }
@@ -176,9 +178,8 @@ void LightingPass::register_graph(RenderGraph *graph,
                                   RGImageHandle gbufferNormal,
                                   RGImageHandle gbufferAlbedo,
                                   RGImageHandle gbufferExtra,
-                                  std::span<RGImageHandle> shadowCascades,
-                                  std::span<RGImageHandle> spotShadowMaps,
-                                  std::span<RGImageHandle> pointShadowFaces)
+                                  const ShadowMaps &maps,
+                                  CloudShadowMap cloudShadow)
 {
     if (!graph || !drawHandle.valid() || !gbufferPosition.valid() || !gbufferNormal.valid() || !gbufferAlbedo.valid() ||
         !gbufferExtra.valid())
@@ -189,31 +190,23 @@ void LightingPass::register_graph(RenderGraph *graph,
     graph->add_pass(
         "Lighting",
         RGPassType::Graphics,
-        [drawHandle, gbufferPosition, gbufferNormal, gbufferAlbedo, gbufferExtra, shadowCascades, spotShadowMaps, pointShadowFaces](RGPassBuilder &builder, EngineContext *)
+        [&](RGPassBuilder &builder, EngineContext *)
         {
             builder.read(gbufferPosition, RGImageUsage::SampledFragment);
             builder.read(gbufferNormal, RGImageUsage::SampledFragment);
             builder.read(gbufferAlbedo, RGImageUsage::SampledFragment);
             builder.read(gbufferExtra, RGImageUsage::SampledFragment);
-            for (size_t i = 0; i < shadowCascades.size(); ++i)
-            {
-                if (shadowCascades[i].valid()) builder.read(shadowCascades[i], RGImageUsage::SampledFragment);
-            }
-            for (size_t i = 0; i < spotShadowMaps.size(); ++i)
-            {
-                if (spotShadowMaps[i].valid()) builder.read(spotShadowMaps[i], RGImageUsage::SampledFragment);
-            }
-            for (size_t i = 0; i < pointShadowFaces.size(); ++i)
-            {
-                if (pointShadowFaces[i].valid()) builder.read(pointShadowFaces[i], RGImageUsage::SampledFragment);
-            }
+            if (cloudShadow.image.valid()) builder.read(cloudShadow.image, RGImageUsage::SampledFragment);
+            for (auto image : maps.cascades) builder.read(image, RGImageUsage::SampledFragment);
+            for (auto image : maps.spots) builder.read(image, RGImageUsage::SampledFragment);
+            for (auto image : maps.points) builder.read(image, RGImageUsage::SampledFragment);
 
             builder.write_color(drawHandle);
         },
-        [this, drawHandle, gbufferPosition, gbufferNormal, gbufferAlbedo, gbufferExtra, shadowCascades, spotShadowMaps, pointShadowFaces](VkCommandBuffer cmd, const RGPassResources &res, EngineContext *ctx)
+        [=, this](VkCommandBuffer cmd, const RGPassResources &res, EngineContext *ctx)
         {
             draw_lighting(cmd, ctx, res, drawHandle, gbufferPosition, gbufferNormal, gbufferAlbedo, gbufferExtra,
-                          shadowCascades, spotShadowMaps, pointShadowFaces);
+                          maps, cloudShadow);
         });
 }
 
@@ -225,9 +218,8 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
                                  RGImageHandle gbufferNormal,
                                  RGImageHandle gbufferAlbedo,
                                  RGImageHandle gbufferExtra,
-                                 std::span<RGImageHandle> shadowCascades,
-                                 std::span<RGImageHandle> spotShadowMaps,
-                                 std::span<RGImageHandle> pointShadowFaces)
+                                 const ShadowMaps &maps,
+                                 CloudShadowMap cloudShadow)
 {
     EngineContext *ctxLocal = context ? context : _context;
     if (!ctxLocal || !ctxLocal->currentFrame) return;
@@ -292,8 +284,9 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
 	                };
 
 	                GraphicsPipelineCreateInfo baseInfo{};
-	                baseInfo.vertexShaderPath = ctxLocal->getAssets()->shaderPath("fullscreen.vert.spv");
+	                baseInfo.vertexShaderPath = ctxLocal->getAssets()->shaderPath("common/fullscreen.vert.spv");
 	                baseInfo.setLayouts.assign(std::begin(layouts), std::end(layouts));
+                    baseInfo.pushConstants = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(CloudShadowData)}};
 	                baseInfo.configure = [ctxLocal](PipelineBuilder &b) {
 	                    b.set_input_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 	                    b.set_polygon_mode(VK_POLYGON_MODE_FILL);
@@ -305,7 +298,7 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
 	                };
 
 	                auto infoRT = baseInfo;
-	                infoRT.fragmentShaderPath = ctxLocal->getAssets()->shaderPath("deferred_lighting.frag.spv");
+	                infoRT.fragmentShaderPath = ctxLocal->getAssets()->shaderPath("lighting/deferred_lighting.frag.spv");
 	                if (!pipelineManager->createGraphicsPipeline("deferred_lighting.rt", infoRT))
 	                {
 	                    Logger::error("[LightingPass] Failed to build deferred_lighting.rt; falling back to non-RT.");
@@ -348,6 +341,7 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
     {
         writer.write_acceleration_structure(1, tlas);
     }
+    ctxLocal->writeSceneTextures(writer);
     writer.update_set(deviceManager->device(), globalDescriptor);
 
     // Allocate and write GBuffer descriptor set for this frame (set = 1).
@@ -363,10 +357,16 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         gbw.write_image(3, extView, ctxLocal->getSamplers()->defaultLinear(),
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        VkImageView cloudView = cloudShadow.image.valid() ? resources.image_view(cloudShadow.image)
+                                                        : ctxLocal->getAssets()->fallbackWhiteView();
+        gbw.write_image(4, cloudView, ctxLocal->getSamplers()->linearClampEdge(),
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         gbw.update_set(deviceManager->device(), gbufferSet);
     }
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _pipeline);
+    vkCmdPushConstants(cmd, _pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof(CloudShadowData), &cloudShadow.data);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _pipelineLayout, 0, 1, &globalDescriptor, 0,
                             nullptr);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _pipelineLayout, 1, 1,
@@ -378,18 +378,17 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
     VkDescriptorSet shadowSet = ctxLocal->currentFrame->_frameDescriptors.allocate(
         deviceManager->device(), _shadowDescriptorLayout);
     {
-        const uint32_t cascadeCount = std::min<uint32_t>(kShadowCascadeCount, static_cast<uint32_t>(shadowCascades.size()));
         std::array<VkDescriptorImageInfo, kShadowCascadeCount> infos{};
-        for (uint32_t i = 0; i < cascadeCount; ++i)
+        for (uint32_t i = 0; i < kShadowCascadeCount; ++i)
         {
             infos[i].sampler = ctxLocal->getSamplers()->shadowLinearClamp();
-            infos[i].imageView = resources.image_view(shadowCascades[i]);
+            infos[i].imageView = resources.image_view(maps.cascades[i]);
             infos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
         VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet = shadowSet;
         write.dstBinding = 0;
-        write.descriptorCount = cascadeCount;
+        write.descriptorCount = kShadowCascadeCount;
         write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         write.pImageInfo = infos.data();
         vkUpdateDescriptorSets(deviceManager->device(), 1, &write, 0, nullptr);
@@ -432,11 +431,7 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _pipelineLayout, 3, 1, &iblSet, 0, nullptr);
 
     // Spot shadow maps descriptor set (set = 4).
-    VkImageView fallbackDepthView = VK_NULL_HANDLE;
-    if (!shadowCascades.empty())
-    {
-        fallbackDepthView = resources.image_view(shadowCascades[0]);
-    }
+    const VkImageView fallbackDepthView = resources.image_view(maps.cascades.front());
     if (fallbackDepthView == VK_NULL_HANDLE)
     {
         return;
@@ -450,9 +445,9 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
         {
             infos[i].sampler = ctxLocal->getSamplers()->shadowLinearClamp();
             infos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            if (i < spotShadowMaps.size() && spotShadowMaps[i].valid())
+            if (i < maps.spots.size() && maps.spots[i].valid())
             {
-                VkImageView v = resources.image_view(spotShadowMaps[i]);
+                VkImageView v = resources.image_view(maps.spots[i]);
                 infos[i].imageView = (v != VK_NULL_HANDLE) ? v : fallbackDepthView;
             }
             else
@@ -479,9 +474,9 @@ void LightingPass::draw_lighting(VkCommandBuffer cmd,
         {
             infos[i].sampler = ctxLocal->getSamplers()->shadowLinearClamp();
             infos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            if (i < pointShadowFaces.size() && pointShadowFaces[i].valid())
+            if (i < maps.points.size() && maps.points[i].valid())
             {
-                VkImageView v = resources.image_view(pointShadowFaces[i]);
+                VkImageView v = resources.image_view(maps.points[i]);
                 infos[i].imageView = (v != VK_NULL_HANDLE) ? v : fallbackDepthView;
             }
             else

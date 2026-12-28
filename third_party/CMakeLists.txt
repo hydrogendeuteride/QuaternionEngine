@@ -7,6 +7,7 @@ add_library(stb_image INTERFACE)
 # Keep fastgltf on the vendored-compatible simdjson path and avoid configure-time downloads.
 set(SIMDJSON_DEVELOPER_MODE OFF CACHE BOOL "Disable simdjson developer targets in the engine build" FORCE)
 set(SIMDJSON_BUILD_STATIC_LIB OFF CACHE BOOL "Build only the primary simdjson target in the engine build" FORCE)
+set(SIMDJSON_INSTALL ON CACHE BOOL "Keep simdjson in an export set for fastgltf install rules" FORCE)
 add_subdirectory(simdjson EXCLUDE_FROM_ALL)
 
 set(FASTGLTF_DOWNLOAD_SIMDJSON OFF CACHE BOOL "Use the engine's simdjson submodule for fastgltf" FORCE)
@@ -32,21 +33,8 @@ if (VULKAN_ENGINE_USE_JOLT)
 
   add_subdirectory(JoltPhysics/Build EXCLUDE_FROM_ALL)
 
-  if (TARGET Jolt AND MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    # Jolt's CMake does not emit its x86 instruction-set definitions for clang-cl
-    # in Ninja builds, while the engine target uses /arch:AVX2. Keep Jolt's ABI
-    # consistent with consumers that include Jolt headers.
-    target_compile_options(Jolt PUBLIC /arch:AVX2)
-    target_compile_definitions(Jolt PUBLIC
-      JPH_USE_AVX2
-      JPH_USE_AVX
-      JPH_USE_SSE4_1
-      JPH_USE_SSE4_2
-      JPH_USE_LZCNT
-      JPH_USE_TZCNT
-      JPH_USE_F16C
-      JPH_USE_FMADD
-    )
+  if(TARGET Jolt)
+    target_link_libraries(Jolt PUBLIC vulkan_engine::cpu_options)
   endif()
 endif()
 
@@ -73,7 +61,7 @@ target_include_directories(glm INTERFACE glm)
 
 add_library(imgui STATIC)
 
-target_include_directories(imgui PUBLIC imgui)
+target_include_directories(imgui PUBLIC imgui imgui/backends)
 
 target_sources(imgui PRIVATE 
   imgui/imgui.h
@@ -83,8 +71,8 @@ target_sources(imgui PRIVATE
   imgui/imgui_draw.cpp
   imgui/imgui_widgets.cpp
   imgui/imgui_tables.cpp
-  imgui/imgui_impl_vulkan.cpp
-  imgui/imgui_impl_sdl2.cpp
+  imgui/backends/imgui_impl_vulkan.cpp
+  imgui/backends/imgui_impl_sdl2.cpp
   )
 
 target_link_libraries(imgui PUBLIC Vulkan::Vulkan SDL2::SDL2)

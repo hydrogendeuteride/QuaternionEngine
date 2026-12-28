@@ -1,14 +1,21 @@
 #ifndef PLANET_TERRAIN_COMMON_GLSL
 #define PLANET_TERRAIN_COMMON_GLSL
 
+#include "planet_hexagon.glsl"
+
 bool terrain_material_enabled()
 {
     return materialData.extra[3].x > 0.5;
 }
 
-vec3 terrain_planet_center_local()
+// Saturn-like polar hexagon painted into the albedo: extra[8] holds the hexagon (see
+// planet_hexagon.glsl). The interior is clearer and bluer; the jet carries bright cloud.
+vec3 terrain_hexagon_albedo(vec3 albedo, vec3 bodyDir)
 {
-    return materialData.extra[4].xyz;
+    vec4 hex = materialData.extra[8];
+    vec2 jet = polar_hexagon(bodyDir, hex);
+    albedo = mix(albedo, albedo * vec3(0.84, 0.88, 0.94), jet.y * hex.w);
+    return mix(albedo, min(albedo * 1.25 + 0.03, vec3(1.0)), jet.x * hex.w);
 }
 
 float terrain_planet_radius_m()
@@ -38,25 +45,10 @@ float terrain_height_max_m()
 
 float terrain_height_offset_m()
 {
-    return max(materialData.extra[6].y, 0.0);
+    return materialData.extra[6].y;
 }
 
-vec3 cubesphere_face_uv_to_direction(int faceIndex, vec2 uv01)
-{
-    vec2 uv = clamp(uv01, vec2(0.0), vec2(1.0)) * 2.0 - 1.0;
-    vec3 dir = vec3(0.0, 0.0, 1.0);
-    switch (faceIndex)
-    {
-        case 0: dir = vec3(1.0, -uv.y, -uv.x); break;
-        case 1: dir = vec3(-1.0, -uv.y, uv.x); break;
-        case 2: dir = vec3(uv.x, 1.0, uv.y); break;
-        case 3: dir = vec3(uv.x, -1.0, -uv.y); break;
-        case 4: dir = vec3(uv.x, -uv.y, 1.0); break;
-        case 5: dir = vec3(-uv.x, -uv.y, -1.0); break;
-        default: break;
-    }
-    return normalize(dir);
-}
+#include "planet/cube_face.glsl"
 
 bool cubesphere_direction_to_face_uv(vec3 dir, out int faceIndex, out vec2 uv01)
 {
@@ -130,41 +122,22 @@ vec3 terrain_surface_position_from_height(int faceIndex,
     return dir * (radiusM + heightOffset + heightM);
 }
 
-vec3 terrain_shading_normal_from_height(vec2 uv, vec3 worldPos, vec3 fallbackNormal)
+vec3 terrain_shading_normal_from_height(vec2 uv, vec3 radialDir)
 {
-    vec3 fallback = normalize(fallbackNormal);
-    if (!terrain_material_enabled())
-    {
-        return fallback;
-    }
-
     float heightScale = terrain_height_max_m();
     if (heightScale <= 0.0)
     {
-        return fallback;
-    }
-
-    vec3 localPos = worldPos - terrain_planet_center_local();
-    float localLen = length(localPos);
-    if (localLen <= 1e-4)
-    {
-        return fallback;
+        return radialDir;
     }
 
     vec2 texelSize = 1.0 / max(vec2(textureSize(metalRoughTex, 0)), vec2(1.0));
-    float edgeDist = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
-    float edgeFade = smoothstep(0.0, 2.0 * max(texelSize.x, texelSize.y), edgeDist);
-    if (edgeFade <= 0.0)
-    {
-        return fallback;
-    }
-
     vec2 uv_dx = dFdx(uv);
     vec2 uv_dy = dFdy(uv);
     float radiusM = terrain_planet_radius_m();
     float heightOffset = terrain_height_offset_m();
     int faceIndex = terrain_face_index();
 
+    // At a face border the clamped taps give a one-sided slope.
     vec2 uvL = vec2(max(uv.x - texelSize.x, 0.0), uv.y);
     vec2 uvR = vec2(min(uv.x + texelSize.x, 1.0), uv.y);
     vec2 uvU = vec2(uv.x, max(uv.y - texelSize.y, 0.0));
@@ -179,28 +152,37 @@ vec3 terrain_shading_normal_from_height(vec2 uv, vec3 worldPos, vec3 fallbackNor
     float len2 = dot(n, n);
     if (len2 <= 1e-8)
     {
-        return fallback;
+        return radialDir;
     }
 
     n *= inversesqrt(len2);
-    vec3 radialDir = localPos / localLen;
     if (dot(n, radialDir) < 0.0)
     {
         n = -n;
     }
 
-    // Clamp extreme deviations using the continuous radialDir (not fallback,
-    // which has patch-boundary discontinuities from CPU-side edge blending).
+    // Clamp extreme deviations against the continuous radial direction.
     // Only suppress normals nearly perpendicular to or facing away from the
     // surface - legitimate steep terrain (up to ~80°) passes through untouched.
     float radialAgreement = clamp(dot(n, radialDir), 0.0, 1.0);
     float radialBias = 1.0 - smoothstep(0.0, 0.15, radialAgreement);
-    n = normalize(mix(n, radialDir, radialBias));
-
-    return normalize(mix(fallback, n, edgeFade));
+    return normalize(mix(n, radialDir, radialBias));
 }
 
-vec3 apply_terrain_detail_normal(vec3 baseNormal, vec2 uv, mat3 normalMatrix)
+vec3 terrain_surface_normal(vec2 uv, vec3 radial, float detailWeight, vec3 bodyGeometricNormal)
+{
+    vec3 coarse = terrain_shading_normal_from_height(uv, radial);
+    vec3 normal = bodyGeometricNormal;
+    float magnitude = length(normal);
+    if (detailWeight <= 0.0 || magnitude <= 0.0)
+    {
+        return coarse;
+    }
+    normal *= (dot(normal, radial) < 0.0 ? -1.0 : 1.0) / magnitude;
+    return normalize(mix(coarse, normal, detailWeight));
+}
+
+vec3 apply_terrain_detail_normal(vec3 baseNormal, vec2 uv)
 {
     if (!terrain_material_enabled())
     {
@@ -221,15 +203,118 @@ vec3 apply_terrain_detail_normal(vec3 baseNormal, vec2 uv, mat3 normalMatrix)
     }
 
     detail_normal_obj *= inversesqrt(len2);
-    vec3 detail_normal_ws = normalize(normalMatrix * detail_normal_obj);
-    vec3 mixed_normal = normalize(mix(baseNormal, detail_normal_ws, strength));
+    vec3 mixed_normal = normalize(mix(baseNormal, detail_normal_obj, strength));
     return (dot(mixed_normal, baseNormal) > 0.0) ? mixed_normal : baseNormal;
+}
+
+// Analytic gradient of smooth 3D value noise, sampled in planet space.
+float rock_hash(uvec3 cell)
+{
+    uint h = cell.x * 1597334677u;
+    h ^= cell.y * 3812015801u ^ cell.z * 2798796415u;
+    h = (h ^ (h >> 16)) * 2246822519u;
+    return float(h ^ (h >> 13)) * (1.0 / 4294967296.0);
+}
+
+float terrain_value_noise(vec3 p)
+{
+    uvec3 cell = uvec3(ivec3(floor(p)));
+    vec3 w = smoothstep(vec3(0.0), vec3(1.0), fract(p));
+    float noise = 0.0;
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        uvec3 corner = uvec3(i, i >> 1, i >> 2) & 1u;
+        vec3 weights = mix(1.0 - w, w, vec3(corner));
+        noise += rock_hash(cell + corner) * weights.x * weights.y * weights.z;
+    }
+    return noise;
+}
+
+float terrain_plain_roughness(float roughness, vec3 radial, vec3 slopeNormal, float oceanCoverage)
+{
+    float strength = materialData.extra[7].z;
+    if (strength <= 0.0)
+    {
+        return roughness;
+    }
+
+    vec3 p = radial * (terrain_planet_radius_m() / 360.0);
+    float footprint = max(length(dFdx(p)), length(dFdy(p)));
+    float slope = length(cross(slopeNormal, radial));
+    float weight = strength * (1.0 - oceanCoverage) * (1.0 - smoothstep(0.04, 0.30, slope));
+    if (weight <= 0.0)
+    {
+        return roughness;
+    }
+
+    // Unresolved noise converges to its mean, preserving the distant material.
+    float noise = 0.5;
+    float coarse = 1.0 - smoothstep(0.22, 0.5, footprint);
+    float fine = 1.0 - smoothstep(0.22, 0.5, footprint * 2.3);
+    if (coarse > 0.0)
+    {
+        noise += 0.73 * coarse * (terrain_value_noise(p) - 0.5);
+    }
+    if (fine > 0.0)
+    {
+        noise += 0.27 * fine * (terrain_value_noise(p * 2.3 + 13.7) - 0.5);
+    }
+    return mix(roughness, max(0.04, roughness * 0.92), weight * noise);
+}
+
+vec3 rock_gradient(vec3 p)
+{
+    uvec3 cell = uvec3(ivec3(floor(p)));
+    vec3 f = fract(p);
+    vec3 w = f * f * (3.0 - 2.0 * f);
+    vec3 gradient = vec3(0.0);
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        uvec3 corner = uvec3(i, i >> 1, i >> 2) & 1u;
+        vec3 weights = mix(1.0 - w, w, vec3(corner));
+        gradient += rock_hash(cell + corner) * (2.0 * vec3(corner) - 1.0)
+                    * weights.yzx * weights.zxy;
+    }
+    return gradient * (6.0 * f * (1.0 - f));
+}
+
+vec3 terrain_rock_normal(vec3 normal, vec3 slopeNormal, vec3 radial)
+{
+    vec3 p = radial * terrain_planet_radius_m();
+    float footprint = max(length(dFdx(p)), length(dFdy(p)));
+    float slope = length(cross(slopeNormal, radial));
+    float mask = smoothstep(0.04, 0.30, slope);
+    vec3 gradient = rock_gradient(p / 45.0) * (1.0 - smoothstep(10.0, 22.5, footprint))
+                  + rock_gradient(p / 11.0) * (0.55 * (1.0 - smoothstep(2.5, 5.5, footprint)));
+    float reliefScale = materialData.extra[7].x;
+    float reliefWeight = materialData.extra[7].y * (1.0 - smoothstep(0.22, 0.5, footprint / reliefScale));
+    if (reliefWeight > 0.0)
+    {
+        gradient += reliefWeight * rock_gradient(p / reliefScale);
+    }
+    return normalize(normal - 0.5 * mask * (gradient - normal * dot(gradient, normal)));
+}
+
+vec3 terrain_view_normal(vec3 shadingNormal, vec3 viewDir)
+{
+    // Height/detail normals can face away from the camera on visible terrain.
+    // Keep their tangential detail, but smoothly lift the view component above
+    // zero so the BRDF cannot abruptly reject the entire direct-light term.
+    const float minFacing = 0.05;
+    float facing = dot(shadingNormal, viewDir);
+    if (facing >= minFacing)
+    {
+        return shadingNormal;
+    }
+
+    // Matches both value and slope at minFacing; stays positive below it.
+    float safeFacing = minFacing * minFacing / (2.0 * minFacing - facing);
+    return normalize(shadingNormal + viewDir * (safeFacing - facing));
 }
 
 float terrain_terminator_visibility(vec2 uv,
                                     vec3 shadedNormal,
-                                    vec3 geometryNormal,
-                                    vec3 worldPos,
+                                    vec3 radialDir,
                                     vec3 sunLocalDir)
 {
     if (!terrain_material_enabled() || !terrain_terminator_enabled())
@@ -237,28 +322,17 @@ float terrain_terminator_visibility(vec2 uv,
         return 1.0;
     }
 
-    vec3 shadedN = normalize(shadedNormal);
-    vec3 geomN = normalize(geometryNormal);
-
     // Use the more sun-facing of the two normals so sloped terrain that is
     // genuinely lit (heightmap normal faces the sun) is not incorrectly
-    // shadowed just because the vertex (radial) normal doesn't.  Using max()
-    // also avoids a patch-boundary discontinuity: geomN transitions from
-    // computed to radial at edges, while shadedN stays continuous.
-    float NdotL = max(dot(geomN, sunLocalDir), dot(shadedN, sunLocalDir));
+    // shadowed just because the radial normal doesn't.
+    vec2 uvDx = dFdx(uv);
+    vec2 uvDy = dFdy(uv);
+    float NdotL = max(dot(radialDir, sunLocalDir), dot(shadedNormal, sunLocalDir));
     if (NdotL >= 0.35)
     {
         return 1.0;
     }
 
-    vec3 localPos = worldPos - terrain_planet_center_local();
-    float localLen = length(localPos);
-    if (localLen <= 1e-4)
-    {
-        return 1.0;
-    }
-
-    vec3 radialDir = localPos / localLen;
     vec3 sunTangent = sunLocalDir - radialDir * dot(radialDir, sunLocalDir);
     float sunTanLen = length(sunTangent);
     if (sunTanLen <= 1e-4)
@@ -296,8 +370,8 @@ float terrain_terminator_visibility(vec2 uv,
     float heightScale = terrain_height_max_m();
     float heightOffset = terrain_height_offset_m();
     float radiusM = terrain_planet_radius_m();
-    float height0 = heightOffset + texture(metalRoughTex, uv).r * heightScale;
-    vec3 currentPos = radialDir * (radiusM + height0);
+    vec3 currentPos = terrain_surface_position_from_height(faceIndex, uv, radiusM, heightOffset,
+                                                          heightScale, uvDx, uvDy);
     float sunSlope = dot(sunLocalDir, radialDir) / max(sunTanLen, 1e-4);
     float maxSlope = -1e6;
 
@@ -309,9 +383,8 @@ float terrain_terminator_visibility(vec2 uv,
             return 1.0;
         }
 
-        vec3 sampleDir = cubesphere_face_uv_to_direction(faceIndex, sampleUv);
-        float sampleHeight = heightOffset + texture(metalRoughTex, sampleUv).r * heightScale;
-        vec3 samplePos = sampleDir * (radiusM + sampleHeight);
+        vec3 samplePos = terrain_surface_position_from_height(faceIndex, sampleUv, radiusM, heightOffset,
+                                                             heightScale, uvDx, uvDy);
         vec3 delta = samplePos - currentPos;
         float vertical = dot(delta, radialDir);
         float horizontal = length(delta - radialDir * vertical);

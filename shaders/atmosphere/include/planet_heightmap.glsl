@@ -1,6 +1,8 @@
+#include "atmosphere/include/body_frame.glsl"
+
 bool terrain_height_enabled()
 {
-    return pc.terrain_params.x > 0.0 || pc.terrain_params.y > 0.0;
+    return pc.terrain_params.x > 0.0 || pc.terrain_params.y != 0.0;
 }
 
 float compute_planet_height_sample_lod(vec3 camLocal, vec3 center, float planetRadius)
@@ -100,7 +102,7 @@ bool cubesphere_direction_to_face_uv(vec3 dir, out int faceIndex, out vec2 uv01)
 float sample_planet_surface_radius(vec3 p, vec3 center, float planetRadius)
 {
     float heightScale = max(pc.terrain_params.x, 0.0);
-    float heightOffset = max(pc.terrain_params.y, 0.0);
+    float heightOffset = pc.terrain_params.y;
     vec3 radial = p - center;
     float radialLen = length(radial);
     if (radialLen <= 1e-5)
@@ -110,7 +112,7 @@ float sample_planet_surface_radius(vec3 p, vec3 center, float planetRadius)
 
     int faceIndex = 0;
     vec2 uv01 = vec2(0.5);
-    cubesphere_direction_to_face_uv(radial / radialLen, faceIndex, uv01);
+    cubesphere_direction_to_face_uv(world_to_body(pc.body_to_world, radial / radialLen), faceIndex, uv01);
     float lod = compute_planet_height_sample_lod(inCamLocal, center, planetRadius);
     return planetRadius + heightOffset + sample_planet_height_face(faceIndex, uv01, lod) * heightScale;
 }
@@ -124,7 +126,7 @@ bool pos_sample_matches_selected_planet_shell(vec3 posSample, vec3 center, float
         return false;
     }
 
-    float heightOffset = max(pc.terrain_params.y, 0.0);
+    float heightOffset = pc.terrain_params.y;
     float heightScale = max(pc.terrain_params.x, 0.0);
     float innerRadius = planetRadius + heightOffset;
     float outerRadius = innerRadius + heightScale;
@@ -156,7 +158,7 @@ bool solve_planet_heightmap_surface_depth(vec3 camLocal,
     }
 
     float heightScale = max(pc.terrain_params.x, 0.0);
-    float heightOffset = max(pc.terrain_params.y, 0.0);
+    float heightOffset = pc.terrain_params.y;
     float innerRadius = planetRadius + heightOffset;
     float outerRadius = innerRadius + heightScale;
     if (outerRadius <= 0.0)

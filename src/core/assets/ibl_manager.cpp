@@ -545,7 +545,7 @@ bool IBLManager::commitPrepared(const PreparedIBLData &data)
     // Synchronize before replacing to avoid destroying images/buffers still referenced by in-flight descriptors.
     if (_ctx->getDevice())
     {
-        VK_CHECK(vkDeviceWaitIdle(_ctx->getDevice()->device()));
+        VK_CHECK(vkQueueWaitIdle(_ctx->getDevice()->graphicsQueue()));
     }
 
     destroyImagesAndSh();

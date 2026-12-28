@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/world.h"
+#include "core/stellar_position.h"
 #include <glm/glm.hpp>
 #include <cstdint>
 
@@ -45,11 +46,14 @@ namespace Physics
         // Position origin
         // ========================================================================
 
-        const WorldVec3 &origin_world() const { return _origin_world; }
+        const StellarPosition &origin() const { return _origin; }
+        // Absolute double for callers with a world-space mirror.
+        WorldVec3 origin_world() const { return _origin.rounded(); }
         uint64_t origin_revision() const { return _origin_revision; }
 
         // Returns true if origin changed
-        bool set_origin_world(const WorldVec3 &new_origin);
+        bool set_origin(const StellarPosition &new_origin);
+        bool set_origin_world(const WorldVec3 &new_origin) { return set_origin(StellarPosition(new_origin)); }
 
         // ========================================================================
         // Velocity origin (for Galilean transforms in high-speed scenarios)
@@ -87,7 +91,7 @@ namespace Physics
         PhysicsWorld *_physics{nullptr}; // non-owning; bound on construction, world must outlive context
 
         // Position origin
-        WorldVec3 _origin_world{0.0, 0.0, 0.0};
+        StellarPosition _origin{};
         uint64_t _origin_revision{0};
 
         // Velocity origin (for inertial frame rebasing)

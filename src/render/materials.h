@@ -7,10 +7,9 @@ class VulkanEngine;
 
 struct GLTFMetallic_Roughness
 {
-    MaterialPipeline opaquePipeline;
-    MaterialPipeline transparentPipeline;
-    MaterialPipeline meshVfxPipeline;
-    MaterialPipeline gBufferPipeline;
+    MaterialPipeline *transparentPipeline = nullptr;
+    MaterialPipeline *meshVfxPipeline = nullptr;
+    MaterialPipeline *gBufferPipeline = nullptr;
 
     VkDescriptorSetLayout materialLayout;
     VkDescriptorSetLayout emptySetLayout = VK_NULL_HANDLE; // placeholder for set=2

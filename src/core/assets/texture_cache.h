@@ -19,9 +19,11 @@ struct FrameResources;
 // Lightweight texture streaming cache.
 // - Requests are deduplicated by a hashable TextureKey.
 // - Loads happen via ResourceManager (deferred uploads supported).
-// - Descriptors registered via watchBinding() are patched in-place
-//   when the image becomes Resident, leveraging UPDATE_AFTER_BIND.
-// - evictToBudget() rewrites watchers to provided fallbacks.
+// - Material bindings registered via watchBinding() are rewritten when the
+//   image becomes Resident; evictToBudget() rewrites them to fallbacks.
+// - Writes are queued and applied in pumpLoads() by copying the material's
+//   current set into its idle spare, writing the spare and swapping the two.
+//   Replaced images are destroyed once no in-flight frame can reference them.
 class TextureCache
 {
 public:
@@ -36,6 +38,7 @@ public:
         bool mipmapped{true};             // generate full mip chain
         ChannelsHint channels{ChannelsHint::Auto}; // prefer narrower formats when possible
         uint32_t mipClampLevels{0};       // 0 = full chain, otherwise limit to N mips
+        uint32_t maxDimension{0};         // 0 = global cap, otherwise cap base size (min with global)
         uint64_t hash{0};                 // stable dedup key
     };
 
@@ -50,24 +53,25 @@ public:
     // Deduplicated request; returns a stable handle.
     TextureHandle request(const TextureKey &key, VkSampler sampler);
 
-    // Register a descriptor binding to patch when the texture is ready.
-    void watchBinding(TextureHandle handle, VkDescriptorSet set, uint32_t binding,
+    // Register a material binding to patch when the texture is ready. The
+    // material must stay at the same address until unwatch().
+    void watchBinding(TextureHandle handle, MaterialInstance &mat, uint32_t binding,
                       VkSampler sampler, VkImageView fallbackView);
 
-    // Replace an existing descriptor binding watch for (set,binding) with a new handle.
+    // Replace an existing watch for (mat,binding) with a new handle.
     // This removes any prior watches for that binding (across all handles), rewrites the
-    // descriptor to fallback immediately, and then registers the new watch.
-    void watchBindingReplace(TextureHandle handle, VkDescriptorSet set, uint32_t binding,
+    // descriptor to fallback, and then registers the new watch.
+    void watchBindingReplace(TextureHandle handle, MaterialInstance &mat, uint32_t binding,
                              VkSampler sampler, VkImageView fallbackView);
 
-    // Remove all watches for a descriptor set (call before destroying the
-    // pool that owns the set). Prevents attempts to patch dead sets.
-    void unwatchSet(VkDescriptorSet set);
+    // Remove all watches for a material (call before destroying it or the
+    // pool that owns its sets). Applies any queued writes first.
+    void unwatch(MaterialInstance &mat);
 
     // Mark a texture as used this frame (for LRU).
     void markUsed(TextureHandle handle, uint32_t frameIndex);
-    // Convenience: mark all handles watched by a descriptor set.
-    void markSetUsed(VkDescriptorSet set, uint32_t frameIndex);
+    // Convenience: mark all handles watched by a material.
+    void markMaterialUsed(const MaterialInstance &mat, uint32_t frameIndex);
 
     // Pin a texture to prevent eviction (useful for UI elements, critical assets).
     // Pinned textures are never evicted by LRU or budget constraints.
@@ -109,12 +113,15 @@ public:
     EntryState state(TextureHandle handle) const;
     // Returns the default image view for a Resident texture, otherwise VK_NULL_HANDLE.
     VkImageView imageView(TextureHandle handle) const;
+    // Base extent of a Resident texture, otherwise {0,0,0}.
+    VkExtent3D extent(TextureHandle handle) const;
     size_t residentBytes() const;
     // CPU-side source bytes currently retained (compressed image payloads kept
     // for potential re-decode). Only applies to entries created with Bytes keys.
     size_t cpuSourceBytes() const;
     // Bytes uploaded during the most recent pumpLoads() call.
     size_t uploaded_bytes_last_pump() const { return _lastPumpUploadedBytes.load(std::memory_order_relaxed); }
+    bool loading() const;
     // Pending decode jobs waiting on worker threads.
     size_t decode_queue_depth() const;
     // Decoded uploads waiting to be admitted to GPU upload.
@@ -129,8 +136,10 @@ public:
     // Clamp decoded image dimensions before upload (progressive resolution).
     // 0 disables clamping. When >0, images larger than this dimension on any axis
     // are downscaled by powers of 2 on the decode thread until within limit.
-    void setMaxUploadDimension(uint32_t dim) { _maxUploadDimension = dim; }
-    uint32_t maxUploadDimension() const { return _maxUploadDimension; }
+    // Resident textures whose size changes under the new cap reload in the background,
+    // keeping the old image bound until the replacement is uploaded.
+    void setMaxUploadDimension(uint32_t dim);
+    uint32_t maxUploadDimension() const;
 
     // If false (default), compressed source bytes are dropped once an image is
     // uploaded to the GPU and descriptors patched. Set true to retain sources
@@ -152,10 +161,26 @@ public:
 private:
     struct Patch
     {
-        VkDescriptorSet set{VK_NULL_HANDLE};
+        MaterialInstance *mat{nullptr};
         uint32_t binding{0};
         VkSampler sampler{VK_NULL_HANDLE};
         VkImageView fallbackView{VK_NULL_HANDLE};
+    };
+
+    struct SetWrite
+    {
+        uint32_t binding{0};
+        VkImageView view{VK_NULL_HANDLE};
+        VkSampler sampler{VK_NULL_HANDLE};
+        uint64_t seq{0};
+    };
+
+    struct RetiredImage
+    {
+        AllocatedImage image{};
+        uint64_t seq{0};         // writes up to this seq must be applied first
+        uint32_t appliedFrame{0};
+        bool applied{false};
     };
 
     struct Entry
@@ -170,6 +195,8 @@ private:
         uint32_t lastUsedFrame{0};
         uint32_t lastEvictedFrame{0};
         uint32_t nextAttemptFrame{0}; // gate reload attempts to reduce churn
+        uint32_t sourceDim{0};        // larger side of the source before any cap
+        bool reloading{false};        // Resident entry re-decoding under a new cap
         std::vector<Patch> patches; // descriptor patches to rewrite
 
         // Source payload for deferred load
@@ -180,7 +207,11 @@ private:
     EngineContext *_context{nullptr};
     std::vector<Entry> _entries;
     std::unordered_map<uint64_t, TextureHandle> _lookup; // key.hash -> handle
-    std::unordered_map<VkDescriptorSet, std::vector<TextureHandle>> _setToHandles;
+    std::unordered_map<const MaterialInstance *, std::vector<TextureHandle>> _materialHandles;
+    std::unordered_map<MaterialInstance *, std::vector<SetWrite>> _pendingWrites;
+    std::unordered_map<const MaterialInstance *, uint32_t> _swapFrames; // frame of last swap
+    std::vector<RetiredImage> _retiredImages;
+    uint64_t _writeSeq{0};
     size_t _residentBytes{0};
     size_t _cpuSourceBytes{0};
     std::atomic<size_t> _lastPumpUploadedBytes{0};
@@ -193,17 +224,26 @@ private:
     size_t _gpuBudgetBytes{std::numeric_limits<size_t>::max()}; // unlimited unless set
     uint32_t _reloadCooldownFrames{2};
     size_t _maxBytesPerPump{128ull * 1024ull * 1024ull}; // 128 MiB/frame upload budget
-    uint32_t _maxUploadDimension{4096};                   // progressive downscale cap
+    uint32_t _maxUploadDimension{4096}; // guarded by _entriesMutex
 
-    void startLoad(Entry &e, ResourceManager &rm);
+    bool needsReload(const Entry &e) const;
     void patchReadyEntry(const Entry &e);
     void patchToFallback(const Entry &e);
+
+    uint32_t currentFrame() const;
+    void queueWrite(MaterialInstance *mat, uint32_t binding, VkImageView view, VkSampler sampler);
+    // Returns false if the spare set is still in flight and force is false.
+    bool applyWrites(MaterialInstance &mat, const std::vector<SetWrite> &writes, bool force);
+    void flushWrites();
+    // Destroy after queued writes stop referencing the image and frames drain.
+    void retireImage(AllocatedImage &image);
 
     // --- Async decode backend ---
     struct DecodeRequest
     {
         TextureHandle handle{InvalidHandle};
         uint32_t generation{0};
+        uint32_t maxDimension{0};
         TextureKey key{};
         std::string path;
         std::vector<uint8_t> bytes;
@@ -212,6 +252,7 @@ private:
     {
         TextureHandle handle{InvalidHandle};
         uint32_t generation{0};
+        uint32_t maxDimension{0};
         int width{0};
         int height{0};
         // Prefer heap pointer from stb to avoid an extra memcpy into a vector.
@@ -224,6 +265,7 @@ private:
         bool srgb{false};
         TextureKey::ChannelsHint channels{TextureKey::ChannelsHint::Auto};
         uint32_t mipClampLevels{0};
+        uint32_t sourceDim{0};
 
         // Compressed path (KTX2 pre-transcoded BCn). When true, 'rgba/heap'
         // are ignored and the fields below describe the payload.

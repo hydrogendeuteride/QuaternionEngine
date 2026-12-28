@@ -101,6 +101,7 @@ void TransparentPass::draw_transparent(VkCommandBuffer cmd,
         deviceManager->device(), descriptorLayouts->gpuSceneDataLayout());
     DescriptorWriter writer;
     writer.write_buffer(0, gpuSceneDataBuffer.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    ctxLocal->writeSceneTextures(writer);
     writer.update_set(deviceManager->device(), globalDescriptor);
 
     // Build IBL descriptor set (set=3) once for this pass
@@ -195,7 +196,7 @@ void TransparentPass::draw_transparent(VkCommandBuffer cmd,
                                     &r.material->materialSet, 0, nullptr);
             if (ctxLocal->textures)
             {
-                ctxLocal->textures->markSetUsed(r.material->materialSet, ctxLocal->frameIndex);
+                ctxLocal->textures->markMaterialUsed(*r.material, ctxLocal->frameIndex);
             }
         }
         if (r.indexBuffer != lastIndexBuffer)

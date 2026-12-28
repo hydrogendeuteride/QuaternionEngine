@@ -1,15 +1,21 @@
 #pragma once
 
+#include <core/stellar_position.h>
 #include <core/types.h>
 #include <core/world.h>
 #include <core/descriptor/descriptors.h>
+#include <scene/planet/planet_frame.h>
 #include <scene/planet/planet_heightmap.h>
 #include <scene/planet/planet_quadtree.h>
+#include <scene/planet/planet_ring_atlas.h>
+#include <scene/planet/planet_shape.h>
+#include <scene/planet/planet_optics.h>
 
 #include <cstdint>
 #include <array>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -29,6 +35,17 @@ struct GLTFMaterial;
 class PlanetSystem
 {
 public:
+    // Distance-LOD texture tiers as per-request max upload dimension (0 = global cap).
+    static constexpr uint32_t k_lod_tier_count = 3u;
+    static constexpr std::array<uint32_t, k_lod_tier_count> k_lod_tier_dims{256u, 1024u, 0u};
+
+    // Tier dimension as a TextureKey::maxDimension; tiers at or above the global cap share its key.
+    static constexpr uint32_t lod_tier_dim(uint32_t tier, uint32_t global_cap)
+    {
+        const uint32_t dim = k_lod_tier_dims[tier];
+        return (global_cap > 0 && dim >= global_cap) ? 0u : dim;
+    }
+
     struct MeshPlanetCreateInfo
     {
         std::string name;
@@ -44,14 +61,27 @@ public:
         // Sphere tessellation (only used when generating a new mesh).
         uint32_t sectors = 48;
         uint32_t stacks = 24;
+        bool distance_lod = false;
+        PlanetRingDesc rings{};
+        PlanetShape shape{};
+        PlanetOptics optics{};
+        glm::dvec3 spin_axis{0.0, 1.0, 0.0};
+        double spin_angle_rad{planet::k_default_spin_angle_rad};
     };
 
     struct TerrainPlanetCreateInfo
     {
+        bool stream_height{false};
         std::string name;
         WorldVec3 center_world{0.0, 0.0, 0.0};
         double radius_m = 1.0;
         bool visible = true;
+        bool distance_lod = false;
+        PlanetRingDesc rings{};
+        PlanetShape shape{};
+        PlanetOptics optics{};
+        glm::dvec3 spin_axis{0.0, 1.0, 0.0};
+        double spin_angle_rad{planet::k_default_spin_angle_rad};
 
         // Simple PBR constants (uses engine default white/flat/black textures).
         glm::vec4 base_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -61,6 +91,9 @@ public:
         // Optional terrain texture root (relative to assets/). If empty, terrain
         // uses fallback textures.
         std::string albedo_dir;
+        // Optional low-res albedo kept resident for distance LOD.
+        std::string albedo_preview_dir;
+        PlanetCloudDeck cloud_deck{};
 
         // Optional height map root (relative to assets/). If empty, terrain has no displacement.
         // Expected files: {px,nx,py,ny,pz,nz}.ktx2 (BC4/R8, linear).
@@ -88,6 +121,11 @@ public:
         std::string specular_dir;
         float specular_strength = 1.0f;
         float specular_roughness = 0.06f;
+        std::string bathymetry_path;
+        bool rock_detail = false;
+        float relief_scale_m = 180.0f;
+        float relief_strength = 0.0f;
+        float plain_roughness_strength = 0.0f;
     };
 
     struct EarthDebugStats
@@ -107,13 +145,42 @@ public:
     struct PlanetBody
     {
         std::string name;
-        WorldVec3 center_world{0.0, 0.0, 0.0};
+        StellarPosition position{};
+        WorldVec3 center_world() const { return position.rounded(); } // Rounded; prefer relative_to().
+        bool stream_height = false;
+        bool stellar = false;
+        bool system_resolved = true;
+        bool in_view() const { return visible && system_resolved; }
+        bool sky_visible = false; // A resolved disk or a detectable point in the last rendered view.
+        std::string host_star;
+        glm::vec3 stellar_color{1.0f};
+        double luminosity_solar{1.0};
+        void set_temperature(double kelvin);
+        double apparent_flux(double distance_m) const;
+        glm::dvec3 relative_to(glm::dvec3 origin) const { return position.relative_to(origin); }
+        glm::dquat zero_spin_to_world{1.0, 0.0, 0.0, 0.0};
+        glm::dquat body_to_world{1.0, 0.0, 0.0, 0.0};
+        void set_spin_angle(double angle_rad);
         double radius_m = 1.0;
         bool visible = true;
 
         // If true, this body is rendered as a cube-sphere quadtree terrain using the Earth patch path.
         // Otherwise, it is rendered as a regular mesh instance (sphere mesh etc.).
         bool terrain = false;
+        bool distance_lod = false;
+        // Ring plane normal, planetshine albedo and atlas slot (-1 = no rings).
+        glm::vec3 ring_normal{0.0f}; // Body-local.
+        float ring_planet_albedo = 0.0f;
+        int ring_slot = -1;
+        // Render shape. radius_m is the equatorial radius of the ellipsoid.
+        PlanetShape shape{};
+        PlanetOptics optics{};
+
+        double polar_scale() const { return shape.polar_scale(); }
+        // Ellipsoid surface radius along a world-space unit direction from the center.
+        double shape_radius_m(const glm::dvec3 &dir_world) const;
+        // Body-frame scale that turns the unit-radius sphere into the ellipsoid.
+        glm::dvec3 shape_scale() const { return glm::dvec3(1.0, polar_scale(), 1.0); }
 
         // Shared PBR constants (used for mesh planets and terrain patch constants).
         glm::vec4 base_color{1.0f, 1.0f, 1.0f, 1.0f};
@@ -123,6 +190,11 @@ public:
         // Terrain-only: cube-face texture root for albedo, relative to assets/.
         // Expected files: {px,nx,py,ny,pz,nz}.ktx2 (legacy names used by current asset pack).
         std::string terrain_albedo_dir;
+        std::string terrain_albedo_preview_dir;
+        PlanetCloudDeck cloud_deck{};
+        using FaceHandles = std::array<uint32_t, 6>;
+        FaceHandles cloud_faces{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+        FaceHandles cloud_previews = cloud_faces;
 
         // Terrain-only: cube-face texture root for height, relative to assets/.
         // Expected files: {px,nx,py,ny,pz,nz}.ktx2 (BC4/R8, linear).
@@ -131,6 +203,10 @@ public:
         double terrain_height_offset_m = 0.0;
         std::string terrain_detail_normal_dir;
         float terrain_detail_normal_strength = 0.0f;
+        bool rock_detail = false;
+        float relief_scale_m = 180.0f;
+        float relief_strength = 0.0f;
+        float plain_roughness_strength = 0.0f;
         std::string terrain_cavity_dir;
         float terrain_cavity_strength = 0.0f;
         bool terrain_enable_terminator_shadow = false;
@@ -146,6 +222,7 @@ public:
         std::string terrain_specular_dir;
         float specular_strength = 1.0f;
         float specular_roughness = 0.06f;
+        uint32_t bathymetry_handle = UINT32_MAX;
 
         std::shared_ptr<MeshAsset> mesh;
         std::shared_ptr<GLTFMaterial> material;
@@ -161,12 +238,16 @@ public:
     void set_enabled(bool enabled) { _enabled = enabled; }
 
     PlanetBody *find_body_by_name(std::string_view name);
+    const PlanetBody *nearest_star(const WorldVec3 &position) const;
 
     const std::vector<PlanetBody> &bodies() const { return _bodies; }
+    PlanetRingAtlas &ring_atlas() { return _ring_atlas; }
+    const PlanetRingAtlas &ring_atlas() const { return _ring_atlas; }
 
     // Returns the terrain displacement height (meters) at the given direction from the planet center.
     // If height mapping is disabled/unavailable, returns 0.
     double sample_terrain_displacement_m(const PlanetBody &body, const glm::dvec3 &dir_from_center) const;
+    void prepare_terrain_height(const PlanetBody &body);
 
     // Runtime planet management
     // - Planets are identified by 'name' (must be unique).
@@ -179,6 +260,7 @@ public:
     void clear_planets(bool destroy_mesh_assets = true);
 
     bool set_planet_center(std::string_view name, const WorldVec3 &center_world);
+    bool set_planet_spin(std::string_view name, double angle_rad);
 
     bool set_planet_radius(std::string_view name, double radius_m);
 
@@ -194,6 +276,7 @@ public:
     }
 
     // Terrain debug stats for a specific planet name (returns empty stats if not found).
+    bool terrain_ready(std::string_view name) const;
     const EarthDebugStats &terrain_debug_stats(std::string_view name) const;
 
     // Back-compat: returns debug stats for the first terrain planet, if any.
@@ -218,6 +301,10 @@ public:
 
 private:
     static constexpr uint32_t k_pinned_patch_level = 2u;
+
+    void assign_rings(PlanetBody &body, const PlanetRingDesc &rings);
+
+    PlanetRingAtlas _ring_atlas;
 
     PlanetBody *find_terrain_body();
 
@@ -281,13 +368,22 @@ private:
         bool bound_specular_enabled = false;
         float bound_specular_strength = 1.0f;
         float bound_specular_roughness = 0.06f;
-        std::string bound_albedo_dir;
-        std::string bound_height_texture_dir;
+        // Texture maps in binding order 1..6: albedo, height, detail normal, cavity, emission, specular.
+        static constexpr uint32_t k_map_count = 6u;
+        struct MapTier
+        {
+            std::string dir;
+            uint32_t max_dim = 0;
+            std::array<uint32_t, k_face_count> handles{UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                                                       UINT32_MAX, UINT32_MAX, UINT32_MAX};
+        };
+        std::array<std::array<MapTier, k_lod_tier_count>, k_map_count> map_tiers{};
+        std::array<std::string, k_map_count> bound_maps{}; // "dir@max_dim" currently bound per map
+        uint32_t lod_tier = 0;
+        uint32_t target_tier = 0;
+        std::future<planet::HeightFaceSet> height_job;
+        std::string requested_height_dir;
         std::string bound_height_dir;
-        std::string bound_detail_normal_dir;
-        std::string bound_cavity_dir;
-        std::string bound_emission_dir;
-        std::string bound_specular_dir;
         double bound_height_max_m = 0.0;
         double bound_height_offset_m = 0.0;
         std::array<planet::HeightFace, 6> height_faces{};
@@ -406,11 +502,11 @@ private:
 
     void ensure_terrain_material_constants_buffer(TerrainState &state,
                                                   const PlanetBody &body,
-                                                  const glm::vec3 &planet_center_local);
+                                                  bool detail_normals_ready);
 
     void ensure_terrain_face_materials(TerrainState &state,
                                        const PlanetBody &body,
-                                       const glm::vec3 &planet_center_local);
+                                       double diameter_px);
 
     void ensure_terrain_height_maps(TerrainState &state, const PlanetBody &body);
 
@@ -422,12 +518,15 @@ private:
 
     void clear_terrain_materials(TerrainState &state);
 
+    void release_map_tiers(TerrainState &state);
+
     uint32_t terrain_patch_resolution_for_body(const PlanetBody &body) const;
     float terrain_target_sse_for_body(const PlanetBody &body) const;
 
     EngineContext *_context = nullptr;
     bool _enabled = true;
     std::vector<PlanetBody> _bodies;
+    std::unordered_map<std::string, std::size_t> _body_indices;
 
     planet::PlanetQuadtree::Settings _earth_quadtree_settings{};
     std::unordered_map<std::string, std::unique_ptr<TerrainState> > _terrain_states;

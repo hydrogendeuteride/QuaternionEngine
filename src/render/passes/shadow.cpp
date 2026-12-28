@@ -34,6 +34,9 @@ static_assert(offsetof(ShadowPushConstants, vertexBuffer) == 64);
 static_assert(offsetof(ShadowPushConstants, objectID) == 72);
 static_assert(offsetof(ShadowPushConstants, cascadeIndex) == 76);
 static_assert(sizeof(ShadowPushConstants) == 80);
+
+constexpr float kCsmDepthBiasConstant = 0.35f;
+constexpr float kCsmDepthBiasSlope = 0.75f;
 } // namespace
 
 void ShadowPass::init(EngineContext *context)
@@ -50,8 +53,8 @@ void ShadowPass::init(EngineContext *context)
     pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
     GraphicsPipelineCreateInfo info{};
-    info.vertexShaderPath = _context->getAssets()->shaderPath("shadow.vert.spv");
-    info.fragmentShaderPath = _context->getAssets()->shaderPath("shadow.frag.spv");
+    info.vertexShaderPath = _context->getAssets()->shaderPath("lighting/shadow.vert.spv");
+    info.fragmentShaderPath = _context->getAssets()->shaderPath("lighting/shadow.frag.spv");
     info.setLayouts = { _context->getDescriptorLayouts()->gpuSceneDataLayout() };
     info.pushConstants = { pc };
     info.configure = [this](PipelineBuilder &b) {
@@ -61,15 +64,15 @@ void ShadowPass::init(EngineContext *context)
         b.set_multisampling_none();
         b.disable_blending();
 
-        // Keep reverse-Z convention for shadow maps to match engine depth usage
-        b.enable_depthtest(true, VK_COMPARE_OP_GREATER_OR_EQUAL);
+        // Shadow matrices use Vulkan's standard 0..1 depth range.
+        b.enable_depthtest(true, VK_COMPARE_OP_LESS_OR_EQUAL);
         b.set_depth_format(VK_FORMAT_D32_SFLOAT);
 
-        // Static depth bias to help with surface acne (tune later).
-        // With GREATER depth testing (reverse-Z style), the bias sign must be negated.
+        // Positive bias pushes casters deeper in standard-Z. Keep CSM lighter than
+        // punctual lights to avoid detached contact shadows across broad cascades.
         b._rasterizer.depthBiasEnable = VK_TRUE;
-        b._rasterizer.depthBiasConstantFactor = -kShadowDepthBiasConstant;
-        b._rasterizer.depthBiasSlopeFactor = -kShadowDepthBiasSlope;
+        b._rasterizer.depthBiasConstantFactor = kCsmDepthBiasConstant;
+        b._rasterizer.depthBiasSlopeFactor = kCsmDepthBiasSlope;
         b._rasterizer.depthBiasClamp = 0.0f;
     };
 
@@ -102,7 +105,7 @@ void ShadowPass::register_graph(RenderGraph *graph, std::span<RGImageHandle> cas
             RGPassType::Graphics,
             [shadowDepth](RGPassBuilder &builder, EngineContext *ctx)
             {
-                VkClearValue clear{}; clear.depthStencil = {0.f, 0};
+                VkClearValue clear{}; clear.depthStencil = {1.0f, 0};
                 builder.write_depth(shadowDepth, true, clear);
 
                 // Ensure index/vertex buffers are tracked as reads (like Geometry)
@@ -179,6 +182,7 @@ void ShadowPass::draw_shadow(VkCommandBuffer cmd,
         deviceManager->device(), descriptorLayouts->gpuSceneDataLayout());
     DescriptorWriter writer;
     writer.write_buffer(0, gpuSceneDataBuffer.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    ctxLocal->writeSceneTextures(writer);
     writer.update_set(deviceManager->device(), globalDescriptor);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);

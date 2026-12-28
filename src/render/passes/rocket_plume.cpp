@@ -33,7 +33,8 @@ namespace
         glm::vec4 emission1;      // rgb plumeColor, w coreStrength
         glm::vec4 params;         // x coreLength, y radialFalloff, z axialFalloff, w softAbsorption
         glm::vec4 noise_shock;    // x noiseStrength, y noiseScale, z noiseSpeed, w shockStrength
-        glm::vec4 shock_misc;     // x shockFrequency, y unused, z unused, w unused
+        glm::vec4 shock_misc;     // x shockFrequency, y shockWidth, z shockDecay, w unused
+        glm::vec4 sheath;         // x strength, y radius, z width, w unused
     };
 
     struct PlumePush
@@ -108,8 +109,8 @@ void RocketPlumePass::init(EngineContext *context)
     }
 
     GraphicsPipelineCreateInfo info{};
-    info.vertexShaderPath = _context->getAssets()->shaderPath("fullscreen.vert.spv");
-    info.fragmentShaderPath = _context->getAssets()->shaderPath("rocket_plume.frag.spv");
+    info.vertexShaderPath = _context->getAssets()->shaderPath("common/fullscreen.vert.spv");
+    info.fragmentShaderPath = _context->getAssets()->shaderPath("effects/rocket_plume.frag.spv");
     info.setLayouts = {
         _context->getDescriptorLayouts()->gpuSceneDataLayout(), // set = 0 (sceneData UBO)
         _inputSetLayout                                         // set = 1 (inputs + instances)
@@ -184,21 +185,20 @@ RGImageHandle RocketPlumePass::register_graph(RenderGraph *graph, RGImageHandle 
 
     // Shader-side camera/gbuffer positions are in render-local space (floating-origin shifted).
     // Convert user-facing world->plume transforms to local->plume each frame.
-    const glm::vec3 origin_local = glm::vec3(ctxLocal->origin_world);
-
     std::vector<GPURocketPlume> instances;
-    instances.reserve(EngineContext::MAX_ROCKET_PLUMES);
-    for (uint32_t i = 0; i < EngineContext::MAX_ROCKET_PLUMES; ++i)
+    instances.reserve(ctxLocal->rocketPlumes.size());
+    for (const RocketPlumeSettings &ps : ctxLocal->rocketPlumes)
     {
-        const RocketPlumeSettings &ps = ctxLocal->rocketPlumes[i];
         if (!ps.enabled)
         {
             continue;
         }
 
         GPURocketPlume gpu{};
-        gpu.world_to_plume = ps.worldToPlume;
-        gpu.world_to_plume[3] += ps.worldToPlume * glm::vec4(origin_local, 0.0f);
+        glm::dmat4 local_to_plume = ps.worldToPlume;
+        local_to_plume[3] += ps.worldToPlume *
+                glm::dvec4(ctxLocal->origin_world, 0.0);
+        gpu.world_to_plume = glm::mat4(local_to_plume);
         gpu.shape = glm::vec4(std::max(0.0f, ps.length),
                               std::max(0.0f, ps.nozzleRadius),
                               ps.expansionAngleRad,
@@ -213,7 +213,14 @@ RGImageHandle RocketPlumePass::register_graph(RenderGraph *graph, RGImageHandle 
                                     std::max(0.001f, ps.noiseScale),
                                     ps.noiseSpeed,
                                     std::max(0.0f, ps.shockStrength));
-        gpu.shock_misc = glm::vec4(std::max(0.0f, ps.shockFrequency), 0.0f, 0.0f, 0.0f);
+        gpu.shock_misc = glm::vec4(std::max(0.0f, ps.shockFrequency),
+                                   std::max(0.001f, ps.shockWidth),
+                                   std::max(0.0f, ps.shockDecay),
+                                   0.0f);
+        gpu.sheath = glm::vec4(std::max(0.0f, ps.sheathStrength),
+                               std::clamp(ps.sheathRadius, 0.0f, 1.0f),
+                               std::max(0.001f, ps.sheathWidth),
+                               0.0f);
 
         instances.push_back(gpu);
     }
@@ -302,7 +309,8 @@ void RocketPlumePass::draw_plumes(VkCommandBuffer cmd,
         return;
     }
 
-    if (!pipelineManager->getGraphics("rocket_plume", _pipeline, _pipelineLayout))
+    if (!pipelineManager->getGraphics(
+            "rocket_plume", _pipeline, _pipelineLayout))
     {
         return;
     }
@@ -329,6 +337,7 @@ void RocketPlumePass::draw_plumes(VkCommandBuffer cmd,
     {
         DescriptorWriter writer;
         writer.write_buffer(0, sceneBuf.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        ctxLocal->writeSceneTextures(writer);
         writer.update_set(deviceManager->device(), globalSet);
     }
 

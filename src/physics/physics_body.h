@@ -5,6 +5,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <cstdint>
 #include <cfloat>
+#include <limits>
 
 namespace Physics
 {
@@ -16,7 +17,9 @@ namespace Physics
 
     struct BodyId
     {
-        uint32_t value{0};
+        static constexpr uint32_t InvalidValue = std::numeric_limits<uint32_t>::max();
+
+        uint32_t value{InvalidValue};
 
         BodyId() = default;
 
@@ -24,7 +27,7 @@ namespace Physics
         {
         }
 
-        bool is_valid() const { return value != 0; }
+        bool is_valid() const { return value != InvalidValue; }
         explicit operator bool() const { return is_valid(); }
         bool operator==(const BodyId &other) const { return value == other.value; }
         bool operator!=(const BodyId &other) const { return value != other.value; }
@@ -153,6 +156,8 @@ namespace Physics
 
         glm::vec3 point{0.0f};
         glm::vec3 normal{0.0f, 1.0f, 0.0f};
+        // Pre-solver linear velocity difference; a shared velocity origin cancels.
+        glm::vec3 relative_velocity{0.0f};
         float penetration_depth{0.0f};
 
         uint32_t self_layer{0};

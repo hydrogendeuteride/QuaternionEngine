@@ -8,6 +8,21 @@
 namespace GameAPI
 {
 
+void Engine::set_plain_background(bool enabled, const glm::vec3& color)
+{
+    if (_engine->_context)
+    {
+        _engine->_context->plainBackground = enabled;
+        _engine->_context->backgroundColor = glm::max(color, glm::vec3(0.0f));
+    }
+}
+
+bool Engine::get_plain_background(glm::vec3& color) const
+{
+    color = _engine->_context ? _engine->_context->backgroundColor : glm::vec3(0.0f);
+    return _engine->_context && _engine->_context->plainBackground;
+}
+
 // ----------------------------------------------------------------------------
 // Shadows
 // ----------------------------------------------------------------------------
@@ -16,7 +31,7 @@ void Engine::set_shadows_enabled(bool enabled)
 {
     if (_engine->_context)
     {
-        _engine->_context->shadowSettings.enabled = enabled;
+        _engine->_context->shadowSettings.enabled = enabled && _engine->_context->renderer.shadows;
     }
 }
 
@@ -461,6 +476,14 @@ glm::vec3 Engine::get_sunlight_direction() const
         return _engine->_sceneManager->getSunlightDirection();
     }
     return glm::vec3(0.0f, -1.0f, 0.0f);
+}
+
+void Engine::set_sunlight_body(std::string_view name)
+{
+    if (_engine->_sceneManager)
+    {
+        _engine->_sceneManager->setSunlightBody(name);
+    }
 }
 
 void Engine::set_sunlight_color(const glm::vec3& color, float intensity)

@@ -135,6 +135,16 @@ static constexpr uint32_t kMaxShadowedPointLights = 4;
 static constexpr uint32_t kPointShadowFaceCount = 6;
 static constexpr uint32_t kMaxPointShadowFaces = kMaxShadowedPointLights * kPointShadowFaceCount;
 
+static constexpr uint32_t kMaxPlanetRings = 4;
+// Set 0 binding holding the planet ring profile array texture.
+static constexpr uint32_t kSceneRingProfileBinding = 2;
+
+struct GPUPlanetRing {
+    glm::vec4 center_radius; // Render-local center and parent planet radius in meters.
+    glm::vec4 normal_slot;   // xyz: world-space unit normal, w: ring profile slot.
+    glm::vec4 extent;        // x/y: profile radius range / planet radius, z: planetshine albedo.
+};
+
 struct GPUSceneData {
     glm::mat4 view;
     glm::mat4 proj;
@@ -149,12 +159,12 @@ struct GPUSceneData {
     // Hybrid ray-query / reflection options (match shaders/input_structures.glsl)
     // rtOptions.x = RT shadows enabled (1/0)
     // rtOptions.y = cascade bitmask (bit i => cascade i assisted)
-    // rtOptions.z = shadow mode (0 = clipmap, 1 = hybrid, 2 = RT only)
+    // rtOptions.z = shadow mode (0 = CSM, 1 = CSM + RT assist, 2 = RT only)
     // rtOptions.w = reflection mode (SSR/RT)
     glm::uvec4 rtOptions;
     // rtParams.x = N·L threshold for hybrid shadows
     // rtParams.y = shadows enabled flag (1.0 = on, 0.0 = off)
-    // rtParams.z = planet receiver clipmap shadow maps enabled flag (RT-only mode)
+    // rtParams.z = planet receiver CSM shadow maps enabled flag (RT-only mode)
     // rtParams.w = sun angular radius (radians) for analytic planet shadow penumbra
     glm::vec4  rtParams;
 
@@ -178,6 +188,7 @@ struct GPUSceneData {
     // lightCounts.x = point light count
     // lightCounts.y = spot light count
     // lightCounts.z = planet occluder count (analytic directional sun shadow)
+    // lightCounts.w = planet ring count
     glm::uvec4 lightCounts;
 
     // Analytic planet shadow occluders (max 4):
@@ -191,6 +202,21 @@ struct GPUSceneData {
     // Time parameters for animated effects (match shaders/input_structures.glsl)
     // timeParams.x = elapsed time (seconds), timeParams.y = delta time (seconds)
     glm::vec4 timeParams;
+
+    // Sun center in render-local meters, radius in w (0 for directional sunlight).
+    glm::vec4 sunPositionRadius;
+
+    GPUPlanetRing planetRings[kMaxPlanetRings];
+    glm::vec4 atmosphereSurface; // xyz: center, w: reference radius in meters
+    glm::vec4 atmosphereIrradiance; // rgb: zenith optical depth, w: diffuse sky irradiance fraction
+    glm::vec4 atmosphereTerrain; // xy: minimum and maximum surface altitudes in meters
+    // Occluder ellipsoids: xyz = unit pole, w = polar / equatorial radius (0 or 1 = sphere).
+    glm::vec4 planetOccluderShapes[4];
+    // Planetshine of the occluders: rgb = geometric albedo, w = faint-light gain (1 = physical).
+    glm::vec4 planetOccluderShine[4];
+    // Eclipse refraction of the occluders: x = grazing optical depth at 550 nm, y = scale height (m),
+    // z = total deflection of a grazing ray (rad), w = cloud floor altitude (m). x = 0 disables it.
+    glm::vec4 planetOccluderRefraction[4];
 };
 
 enum class MaterialPass :uint8_t {
@@ -209,6 +235,10 @@ struct MaterialInstance {
     MaterialPipeline* pipeline;
     VkDescriptorSet materialSet;
     MaterialPass passType;
+    // Same-layout twin of materialSet. TextureCache rewrites it while idle and
+    // swaps the two, so in-flight frames never see a descriptor update.
+    VkDescriptorSet spareSet{VK_NULL_HANDLE};
+    uint32_t bindingCount{0}; // bindings 0..N-1, one descriptor each
 };
 
 struct Vertex {

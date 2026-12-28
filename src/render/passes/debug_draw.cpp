@@ -31,8 +31,8 @@ namespace
     static_assert(sizeof(DebugDrawPushConstants) >= 88);
     static_assert((sizeof(DebugDrawPushConstants) % 4) == 0);
 
-    constexpr const char *k_debug_vert = "debug_lines.vert.spv";
-    constexpr const char *k_debug_frag = "debug_lines.frag.spv";
+    constexpr const char *k_debug_vert = "debug/debug_draw_lines.vert.spv";
+    constexpr const char *k_debug_frag = "debug/debug_lines.frag.spv";
 
     constexpr const char *k_ldr_depth = "debug_lines.ldr.depth";
     constexpr const char *k_ldr_overlay = "debug_lines.ldr.overlay";
@@ -48,7 +48,7 @@ void DebugDrawPass::init(EngineContext *context)
         return;
     }
 
-    const VkFormat ldrFormat = _context->getSwapchain()->swapchainImageFormat();
+    const VkFormat ldrFormat = SwapchainManager::sdr_format;
     const VkFormat hdrFormat = _context->getSwapchain()->drawImage().imageFormat;
     const VkFormat depthFormat = _context->getSwapchain()->depthImage().imageFormat;
 

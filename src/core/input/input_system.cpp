@@ -3,11 +3,17 @@
 #include "SDL2/SDL.h"
 
 #include <algorithm>
-#include <cstring>
+#include <utility>
 
 struct InputSystem::Impl
 {
-    std::vector<SDL_Event> sdl_events{};
+    struct SdlEventRecord
+    {
+        SDL_Event event{};
+        std::string extended_edit_utf8{};
+    };
+
+    std::vector<SdlEventRecord> sdl_events{};
 };
 
 namespace
@@ -64,6 +70,7 @@ void InputState::begin_frame()
 
     std::fill(_mouse_pressed.begin(), _mouse_pressed.end(), 0);
     std::fill(_mouse_released.begin(), _mouse_released.end(), 0);
+    std::fill(_mouse_double_clicked.begin(), _mouse_double_clicked.end(), 0);
 
     _mouse_delta = glm::vec2(0.0f);
     _wheel_delta = glm::vec2(0.0f);
@@ -111,6 +118,13 @@ bool InputState::mouse_released(MouseButton button) const
     return _mouse_released[idx] != 0;
 }
 
+bool InputState::mouse_double_clicked(MouseButton button) const
+{
+    const size_t idx = mouse_index(button);
+    if (idx >= _mouse_double_clicked.size()) return false;
+    return _mouse_double_clicked[idx] != 0;
+}
+
 size_t InputState::key_index(Key key)
 {
     return static_cast<size_t>(static_cast<uint16_t>(key));
@@ -145,7 +159,7 @@ void InputState::set_key(Key key, bool down, bool repeat)
     }
 }
 
-void InputState::set_mouse_button(MouseButton button, bool down)
+void InputState::set_mouse_button(MouseButton button, bool down, const uint8_t click_count)
 {
     const size_t idx = mouse_index(button);
     if (idx >= _mouse_down.size()) return;
@@ -157,6 +171,10 @@ void InputState::set_mouse_button(MouseButton button, bool down)
         if (!was_down)
         {
             _mouse_pressed[idx] = 1;
+        }
+        if (click_count >= 2)
+        {
+            _mouse_double_clicked[idx] = 1;
         }
     }
     else
@@ -196,6 +214,7 @@ void InputSystem::begin_frame()
 {
     _state.begin_frame();
     _events.clear();
+    _text_input.committed_utf8.clear();
     if (_impl)
     {
         _impl->sdl_events.clear();
@@ -212,7 +231,36 @@ void InputSystem::pump_events()
     SDL_Event e{};
     while (SDL_PollEvent(&e) != 0)
     {
-        _impl->sdl_events.push_back(e);
+        if (e.type == SDL_TEXTINPUT)
+        {
+            _text_input.composing_utf8.clear();
+            _text_input.selection_start = 0;
+            _text_input.selection_length = 0;
+            _text_input.committed_utf8.append(e.text.text);
+        }
+        else if (e.type == SDL_TEXTEDITING)
+        {
+            _text_input.composing_utf8 = e.edit.text;
+            _text_input.selection_start = e.edit.start;
+            _text_input.selection_length = e.edit.length;
+        }
+        else if (e.type == SDL_TEXTEDITING_EXT)
+        {
+            _text_input.composing_utf8 = e.editExt.text ? e.editExt.text : "";
+            _text_input.selection_start = e.editExt.start;
+            _text_input.selection_length = e.editExt.length;
+        }
+
+        Impl::SdlEventRecord native_event{};
+        native_event.event = e;
+        if (e.type == SDL_TEXTEDITING_EXT)
+        {
+            native_event.extended_edit_utf8 = e.editExt.text ? e.editExt.text : "";
+            native_event.event.editExt.text = nullptr;
+            SDL_free(e.editExt.text);
+            e.editExt.text = nullptr;
+        }
+        _impl->sdl_events.push_back(std::move(native_event));
 
         // Track app/window state
         if (e.type == SDL_QUIT)
@@ -239,6 +287,23 @@ void InputSystem::pump_events()
                 case SDL_WINDOWEVENT_MOVED:
                     _resize_requested = true;
                     _last_resize_event_ms = SDL_GetTicks();
+                    break;
+                case SDL_WINDOWEVENT_FOCUS_GAINED:
+                    _state._focused = true;
+                    break;
+                case SDL_WINDOWEVENT_FOCUS_LOST:
+                    _state._focused = false;
+                    _state._keys_down.fill(0);
+                    _state._keys_pressed.fill(0);
+                    _state._keys_released.fill(0);
+                    _state._mouse_down.fill(0);
+                    _state._mouse_pressed.fill(0);
+                    _state._mouse_released.fill(0);
+                    _state._mouse_double_clicked.fill(0);
+                    _state._mods = {};
+                    _text_input.composing_utf8.clear();
+                    _text_input.selection_start = 0;
+                    _text_input.selection_length = 0;
                     break;
                 default:
                     break;
@@ -275,7 +340,7 @@ void InputSystem::pump_events()
             const InputModifiers mods = mods_from_sdl(static_cast<SDL_Keymod>(SDL_GetModState()));
 
             _state.set_modifiers(mods);
-            _state.set_mouse_button(btn, down);
+            _state.set_mouse_button(btn, down, e.button.clicks);
             _state.add_mouse_motion(glm::vec2(static_cast<float>(e.button.x), static_cast<float>(e.button.y)),
                                     glm::vec2(0.0f));
 
@@ -284,6 +349,7 @@ void InputSystem::pump_events()
             ev.timestamp_ms = e.button.timestamp;
             ev.mods = mods;
             ev.mouse_button = btn;
+            ev.click_count = e.button.clicks;
             ev.mouse_pos = glm::vec2(static_cast<float>(e.button.x), static_cast<float>(e.button.y));
             _events.push_back(ev);
         }
@@ -320,6 +386,41 @@ void InputSystem::pump_events()
     }
 }
 
+void InputSystem::start_text_input()
+{
+    SDL_StartTextInput();
+}
+
+void InputSystem::stop_text_input()
+{
+    SDL_StopTextInput();
+    _text_input.composing_utf8.clear();
+    _text_input.selection_start = 0;
+    _text_input.selection_length = 0;
+}
+
+bool InputSystem::text_input_active() const
+{
+    return SDL_IsTextInputActive() == SDL_TRUE;
+}
+
+void InputSystem::set_text_input_area(const int32_t x,
+                                      const int32_t y,
+                                      const int32_t width,
+                                      const int32_t height)
+{
+    const SDL_Rect rect{x, y, std::max(width, 1), std::max(height, 1)};
+    SDL_SetTextInputRect(&rect);
+}
+
+void InputSystem::clear_text_composition()
+{
+    SDL_ClearComposition();
+    _text_input.composing_utf8.clear();
+    _text_input.selection_start = 0;
+    _text_input.selection_length = 0;
+}
+
 void InputSystem::set_cursor_mode(CursorMode mode)
 {
     if (_cursor_mode == mode)
@@ -346,6 +447,23 @@ void InputSystem::set_cursor_mode(CursorMode mode)
     _cursor_mode = mode;
 }
 
+void InputSystem::set_mouse_capture(bool enabled)
+{
+    if (_mouse_captured == enabled)
+    {
+        return;
+    }
+
+    if (SDL_CaptureMouse(enabled ? SDL_TRUE : SDL_FALSE) == 0)
+    {
+        _mouse_captured = enabled;
+    }
+    else if (!enabled)
+    {
+        _mouse_captured = false;
+    }
+}
+
 void InputSystem::for_each_native_event(NativeEventCallback callback, void *user) const
 {
     if (!_impl || !callback)
@@ -353,12 +471,18 @@ void InputSystem::for_each_native_event(NativeEventCallback callback, void *user
         return;
     }
 
-    for (const SDL_Event &e: _impl->sdl_events)
+    for (const Impl::SdlEventRecord &record: _impl->sdl_events)
     {
+        SDL_Event event = record.event;
+        if (event.type == SDL_TEXTEDITING_EXT)
+        {
+            // NativeEventView is valid only for the duration of the callback.
+            event.editExt.text = const_cast<char *>(record.extended_edit_utf8.c_str());
+        }
+
         NativeEventView view{};
         view.backend = NativeBackend::SDL2;
-        view.data = &e;
+        view.data = &event;
         callback(user, view);
     }
 }
-

@@ -20,6 +20,8 @@ void DescriptorManager::init(DeviceManager *deviceManager)
             // TLAS for ray query (set=0,binding=1)
             builder.add_binding(1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
         }
+        // Planet ring profiles (set=0,binding=2), shared by ring rendering and analytic shadows.
+        builder.add_binding(kSceneRingProfileBinding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         _gpuSceneDataDescriptorLayout = builder.build(
             _deviceManager->device(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
             nullptr, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);

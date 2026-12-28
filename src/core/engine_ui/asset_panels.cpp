@@ -89,9 +89,14 @@ namespace vk_engine::debug_ui
         {
             eng->_textureCache->setCpuSourceBudget((size_t) cpuBudgetMiB * 1048576ull);
         }
+        // Changing the cap reloads resident textures, so apply on release rather than per drag step.
         static int maxUploadDim = 4096;
-        maxUploadDim = (int) eng->_textureCache->maxUploadDimension();
-        if (ImGui::SliderInt("Max Upload Dimension", &maxUploadDim, 0, 8192))
+        if (!ImGui::IsAnyItemActive())
+        {
+            maxUploadDim = (int) eng->_textureCache->maxUploadDimension();
+        }
+        ImGui::SliderInt("Max Upload Dimension", &maxUploadDim, 0, 8192);
+        if (ImGui::IsItemDeactivatedAfterEdit())
         {
             eng->_textureCache->setMaxUploadDimension((uint32_t) std::max(0, maxUploadDim));
         }
@@ -130,6 +135,7 @@ namespace vk_engine::debug_ui
         }
     }
 
+#if VKR_MESH
     static const char *job_state_name(AsyncAssetLoader::JobState s)
     {
         using JS = AsyncAssetLoader::JobState;
@@ -221,5 +227,6 @@ namespace vk_engine::debug_ui
             eng->preloadInstanceTextures(gltfName);
         }
     }
+#endif
 
 } // namespace vk_engine::debug_ui

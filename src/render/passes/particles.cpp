@@ -40,11 +40,11 @@ namespace
     {
         glm::uvec4 header;              // x=base, y=count, z=reset, w=unused
         glm::vec4 sim;                  // x=dt, y=time, z=drag, w=gravity
-        glm::vec4 origin_delta;         // xyz origin delta local
+        glm::vec4 origin_delta;         // xyz origin delta local, w=motion delta z
         glm::vec4 emitter_pos_radius;   // xyz emitter pos local, w=spawn radius
         glm::vec4 emitter_dir_cone;     // xyz emitter dir local, w=cone angle (radians)
         glm::vec4 ranges;               // x=minSpeed, y=maxSpeed, z=minLife, w=maxLife
-        glm::vec4 size_range;           // x=minSize, y=maxSize, z/w unused
+        glm::vec4 size_range;           // x=minSize, y=maxSize, z/w=motion delta x/y
         glm::vec4 color;                // rgba
     };
     static_assert(sizeof(ParticleUpdatePushConstants) == 128);
@@ -109,7 +109,7 @@ void ParticlePass::preload_vfx_texture(const std::string &assetName)
     (void)get_or_load_vfx_texture(assetName);
 }
 
-void ParticlePass::preload_needed_textures()
+void ParticlePass::preload_textures()
 {
     if (!_context) return;
     for (const auto &sys : _systems)
@@ -298,7 +298,7 @@ void ParticlePass::init(EngineContext *context)
     // Compute update pipeline + instance.
     {
         ComputePipelineCreateInfo ci{};
-        ci.shaderPath = _context->getAssets()->shaderPath("particles_update.comp.spv");
+        ci.shaderPath = _context->getAssets()->shaderPath("particles/particles_update.comp.spv");
         ci.descriptorTypes = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         ci.pushConstantSize = sizeof(ParticleUpdatePushConstants);
         ci.pushConstantStages = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -312,7 +312,7 @@ void ParticlePass::init(EngineContext *context)
     // Compute block sort + index build pipelines (alpha block-sorting).
     {
         ComputePipelineCreateInfo sortCi{};
-        sortCi.shaderPath = _context->getAssets()->shaderPath("particles_sort_blocks.comp.spv");
+        sortCi.shaderPath = _context->getAssets()->shaderPath("particles/particles_sort_blocks.comp.spv");
         sortCi.descriptorTypes = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         sortCi.pushConstantSize = sizeof(ParticleSortPushConstants);
         sortCi.pushConstantStages = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -324,7 +324,7 @@ void ParticlePass::init(EngineContext *context)
                                                       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0);
 
         ComputePipelineCreateInfo buildCi{};
-        buildCi.shaderPath = _context->getAssets()->shaderPath("particles_build_indices.comp.spv");
+        buildCi.shaderPath = _context->getAssets()->shaderPath("particles/particles_build_indices.comp.spv");
         buildCi.descriptorTypes = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         buildCi.pushConstantSize = sizeof(ParticleBuildIndicesPushConstants);
         buildCi.pushConstantStages = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -338,8 +338,8 @@ void ParticlePass::init(EngineContext *context)
 
     // Graphics pipelines for render (additive + optional alpha).
     {
-        const std::string vert = _context->getAssets()->shaderPath("particles.vert.spv");
-        const std::string frag = _context->getAssets()->shaderPath("particles.frag.spv");
+        const std::string vert = _context->getAssets()->shaderPath("particles/particles.vert.spv");
+        const std::string frag = _context->getAssets()->shaderPath("particles/particles.frag.spv");
 
         GraphicsPipelineCreateInfo base{};
         base.vertexShaderPath = vert;
@@ -732,9 +732,16 @@ void ParticlePass::register_graph(RenderGraph *graph, RGImageHandle hdrTarget, R
                 const float radius = clamp_nonnegative(sys.params.spawn_radius);
                 const float drag = clamp_nonnegative(sys.params.drag);
                 const float gravity = sys.params.gravity;
+                glm::vec3 motionDelta = sys.params.motion_delta_local;
+                if (!std::isfinite(motionDelta.x) ||
+                    !std::isfinite(motionDelta.y) ||
+                    !std::isfinite(motionDelta.z))
+                {
+                    motionDelta = glm::vec3(0.0f);
+                }
 
                 pc.sim = glm::vec4(_dt_sec, _time_sec, drag, gravity);
-                pc.origin_delta = glm::vec4(_origin_delta_local, 0.0f);
+                pc.origin_delta = glm::vec4(_origin_delta_local, motionDelta.z);
                 pc.emitter_pos_radius = glm::vec4(sys.params.emitter_pos_local, radius);
 
                 glm::vec3 dir = safe_normalize(sys.params.emitter_dir_local, glm::vec3(0.0f, 1.0f, 0.0f));
@@ -742,7 +749,10 @@ void ParticlePass::register_graph(RenderGraph *graph, RGImageHandle hdrTarget, R
                 pc.emitter_dir_cone = glm::vec4(dir, coneRad);
 
                 pc.ranges = glm::vec4(minSpeed, maxSpeed, minLife, maxLife);
-                pc.size_range = glm::vec4(minSize, maxSize, 0.0f, 0.0f);
+                pc.size_range = glm::vec4(minSize,
+                                          maxSize,
+                                          motionDelta.x,
+                                          motionDelta.y);
                 pc.color = sys.params.color;
 
                 ComputeDispatchInfo di{};
@@ -803,6 +813,9 @@ void ParticlePass::register_graph(RenderGraph *graph, RGImageHandle hdrTarget, R
                 }
 
                 sys.reset = false;
+                // Consume the per-frame delta so a stale value is never
+                // re-applied when the game stops updating (e.g. paused).
+                sys.params.motion_delta_local = glm::vec3(0.0f);
             }
         });
 
@@ -850,6 +863,7 @@ void ParticlePass::register_graph(RenderGraph *graph, RGImageHandle hdrTarget, R
             {
                 DescriptorWriter w;
                 w.write_buffer(0, sceneBuf.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+                ctxLocal->writeSceneTextures(w);
                 w.update_set(dev->device(), globalSet);
             }
 

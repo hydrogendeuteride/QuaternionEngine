@@ -84,6 +84,14 @@ void AtmospherePass::ensure_cloud_textures(EngineContext *context)
     }
 
     ResourceManager *resources = ctx->getResources();
+    bool uploaded = false;
+    const auto retire = [&](AllocatedImage &image) {
+        if (ctx->currentFrame)
+            ctx->currentFrame->_deletionQueue.push_function([resources, old = image]() { resources->destroy_image(old); });
+        else
+            resources->destroy_image(image);
+        image = {};
+    };
 
     auto reload_cloud_tex_2d = [&](AllocatedImage &dst, std::string &loaded_path, const std::string &wanted_path)
     {
@@ -94,8 +102,7 @@ void AtmospherePass::ensure_cloud_textures(EngineContext *context)
 
         if (dst.image != VK_NULL_HANDLE)
         {
-            resources->destroy_image(dst);
-            dst = {};
+            retire(dst);
         }
 
         loaded_path = wanted_path;
@@ -108,6 +115,7 @@ void AtmospherePass::ensure_cloud_textures(EngineContext *context)
         ktxutil::Ktx2D ktx{};
         if (!absolute_path.empty() && ktxutil::load_ktx2_2d(absolute_path.c_str(), ktx))
         {
+            uploaded = true;
             dst = resources->create_image_compressed_layers(
                 ktx.bytes.data(),
                 ktx.bytes.size(),
@@ -128,8 +136,7 @@ void AtmospherePass::ensure_cloud_textures(EngineContext *context)
 
         if (dst.image != VK_NULL_HANDLE)
         {
-            resources->destroy_image(dst);
-            dst = {};
+            retire(dst);
         }
 
         loaded_path = wanted_path;
@@ -142,6 +149,7 @@ void AtmospherePass::ensure_cloud_textures(EngineContext *context)
         ktxutil::Ktx3D ktx{};
         if (!absolute_path.empty() && ktxutil::load_ktx2_3d(absolute_path.c_str(), ktx))
         {
+            uploaded = true;
             dst = resources->create_image_compressed_layers(
                 ktx.bytes.data(),
                 ktx.bytes.size(),
@@ -162,8 +170,7 @@ void AtmospherePass::ensure_cloud_textures(EngineContext *context)
 
         if (dst.image != VK_NULL_HANDLE)
         {
-            resources->destroy_image(dst);
-            dst = {};
+            retire(dst);
         }
 
         loaded_path = wanted_path;
@@ -176,6 +183,7 @@ void AtmospherePass::ensure_cloud_textures(EngineContext *context)
         ktxutil::Ktx3D ktx{};
         if (!absolute_path.empty() && ktxutil::load_ktx2_3d(absolute_path.c_str(), ktx))
         {
+            uploaded = true;
             dst = resources->create_image_compressed_layers(
                 ktx.bytes.data(),
                 ktx.bytes.size(),
@@ -191,5 +199,8 @@ void AtmospherePass::ensure_cloud_textures(EngineContext *context)
     reload_cloud_tex_2d(_cloudOverlayTex, _cloudOverlayLoadedPath, ctx->planetClouds.overlayTexturePath);
     reload_cloud_tex_2d(_cloudNoiseTex, _cloudNoiseLoadedPath, ctx->planetClouds.noiseTexturePath);
     reload_cloud_tex_3d(_cloudNoiseTex3D, _cloudNoise3DLoadedPath, ctx->planetClouds.noiseTexture3DPath);
+    // Publish new sampled views only after copies and layout transitions complete.
+    // Reload is infrequent; normal frames never wait here.
+    if (uploaded) resources->process_queued_uploads_immediate();
 }
 
