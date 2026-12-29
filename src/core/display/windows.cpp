@@ -81,16 +81,18 @@ namespace render_output
             Monitor poll() override
             {
                 const auto now = GetTickCount64();
+                if (now < next_check) return current;
+                next_check = now + 250;
                 const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-                if (monitor == previous && now < next_check) return current;
-                next_check = now + 500;
                 const bool stale = !factory || !factory->IsCurrent();
                 if (stale)
                 {
                     factory.Reset();
                     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return current = {};
                 }
-                if (stale || previous != monitor || current.hdr)
+                // Re-enumerate only when DXGI invalidates the factory or the
+                // window moves. QueryDisplayConfig is expensive on hybrid GPUs.
+                if (stale || previous != monitor)
                     current = read_monitor(factory.Get(), monitor);
                 previous = monitor;
                 return current;
