@@ -7,27 +7,31 @@
 #include "core/util/initializers.h"
 #include "resource.h"
 #include <stdexcept>
-#include <string_view>
+#include <algorithm>
 
-namespace
+float SwapchainManager::peak_nits() const
 {
-    bool kde_wayland()
-    {
-#if defined(__linux__)
-        const char *driver = SDL_GetCurrentVideoDriver();
-        const char *desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
-        if (!driver || std::string_view(driver) != "wayland" || !desktop) return false;
-        std::string_view names(desktop);
-        while (!names.empty())
-        {
-            const auto end = names.find(':');
-            if (names.substr(0, end) == "KDE") return true;
-            if (end == names.npos) break;
-            names.remove_prefix(end + 1);
-        }
-#endif
-        return false;
-    }
+    if (display.peak > 0.f) return display.peak;
+    return _monitor.peak >= 80.f && _monitor.peak <= 10000.f ? _monitor.peak : 1000.f;
+}
+
+float SwapchainManager::ui_nits() const
+{
+    const float white = display.ui_white > 0.f ? display.ui_white : _monitor.sdr_white;
+    return std::min(white >= 40.f && white <= 10000.f ? white : 140.f, peak_nits());
+}
+
+bool SwapchainManager::poll_display()
+{
+    if (!_probe) return false;
+    const auto next = _probe->poll();
+    if (next == _monitor) return false;
+    const bool recreate = display.requested == Output::Auto && next.hdr != _monitor.hdr;
+    _monitor = next;
+    Logger::info("[Display] Monitor {} | peak {} nits | SDR white {} nits",
+                 next.hdr ? "HDR" : "SDR", next.peak, next.sdr_white);
+    if (!recreate && _swapchain) update_hdr_metadata();
+    return recreate;
 }
 
 // Swapchain + per-frame targets (HDR draw, depth, GBuffer) management.
@@ -35,8 +39,10 @@ namespace
 // Create/resize/destroy logic keeps per-frame images in a local deletion queue
 // so they are cleaned up with the swapchain. The engine imports those images
 // into the Render Graph each frame.
-void SwapchainManager::init_swapchain()
+void SwapchainManager::init_swapchain(SDL_Window *window)
 {
+    if (window) _probe = render_output::watch_monitor(window);
+    poll_display();
     create_swapchain(_windowExtent.width, _windowExtent.height);
 
     // Create images used across the frame (draw, depth, GBuffer).
@@ -72,6 +78,7 @@ void SwapchainManager::set_window_extent_from_window(struct SDL_Window *window)
 
 void SwapchainManager::cleanup()
 {
+    _probe.reset();
     _deletionQueue.flush();
     destroy_swapchain();
     Logger::info("SwapchainManager::cleanup()");
@@ -202,7 +209,7 @@ void SwapchainManager::create_swapchain(uint32_t width, uint32_t height)
         auto builder = swapchainBuilder;
         if (requested == Output::ScRGB)
             builder.add_fallback_format({hdr_format, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT});
-        if (requested == Output::HDR10)
+        if (requested == Output::HDR10 || (requested == Output::ScRGB && display.requested == Output::Auto))
         {
             builder.add_fallback_format({VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT});
             builder.add_fallback_format({VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT});
@@ -224,8 +231,11 @@ void SwapchainManager::create_swapchain(uint32_t width, uint32_t height)
             .add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
             .build();
     };
-    auto result = build(display.requested);
-    if (!result && display.requested != Output::SDR)
+    const auto preferred = render_output::preferred_output(display.requested, _monitor.hdr);
+    auto result = build(preferred);
+    if (!result && preferred == Output::ScRGB && display.requested == Output::Auto)
+        result = build(Output::HDR10);
+    if (!result && preferred != Output::SDR)
         result = build(Output::SDR);
     if (!result)
         throw std::runtime_error("Swapchain creation failed: " + result.error().message());
@@ -243,13 +253,11 @@ void SwapchainManager::create_swapchain(uint32_t width, uint32_t height)
     _encode_srgb = (vkbSwapchain.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
                     vkbSwapchain.color_space == VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT) &&
                    _swapchainImageFormat != VK_FORMAT_B8G8R8A8_SRGB && _swapchainImageFormat != VK_FORMAT_R8G8B8A8_SRGB;
-    // KWin maps parametric linear and PQ reference whites (80 and 203 nits)
-    // to the same display white. Scale the linear signal AND its content peak
-    // so that KWin applies the same highlight compression to both.
-    _sc_rgb_scale = _output == Output::ScRGB && kde_wayland() ? 80.f / 203.f : 1.f;
+    _sc_rgb_scale = _output == Output::ScRGB ? _monitor.sc_rgb_scale : 1.f;
     constexpr const char *names[] = {"SDR", "scRGB", "HDR10 PQ", "Display P3"};
     Logger::info("[Display] {} | format {} | color space {}{}", names[static_cast<int>(_output)],
                  int(_swapchainImageFormat), int(vkbSwapchain.color_space),
+                 display.requested == Output::Auto ? " (auto)" :
                  _output == display.requested ? "" : " (requested output unavailable)");
 
     _swapchainExtent = vkbSwapchain.extent;
@@ -274,7 +282,7 @@ void SwapchainManager::update_hdr_metadata()
     auto set = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(device, "vkSetHdrMetadataEXT"));
     if (!set) return;
     const bool linear = _output == Output::ScRGB;
-    const float peak = display.peak * _sc_rgb_scale;
+    const float peak = peak_nits() * _sc_rgb_scale;
     const VkHdrMetadataEXT metadata{
         .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
         .displayPrimaryRed = linear ? VkXYColorEXT{0.64f, 0.33f} : VkXYColorEXT{0.708f, 0.292f},
@@ -323,6 +331,7 @@ void SwapchainManager::resize_swapchain(struct SDL_Window *window)
     // is much cheaper than blocking the whole device.
     VK_CHECK(vkQueueWaitIdle(_deviceManager->graphicsQueue()));
 
+    poll_display();
     destroy_swapchain();
 
     _windowExtent.width = w;

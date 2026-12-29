@@ -404,6 +404,7 @@ WindowSettings Engine::get_window_settings() const
     {
         out.output = swap->display.requested;
         out.active_output = swap->output();
+        out.hdr_peak_nits = swap->hdr() ? swap->peak_nits() : 0.f;
     }
 
     if (_engine->_window)

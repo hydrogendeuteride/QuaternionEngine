@@ -139,11 +139,12 @@ RGImageHandle TonemapPass::register_graph(RenderGraph *graph, RGImageHandle inpu
     const bool video = target == Target::VideoSDR || target == Target::VideoHDR;
     const bool hdr = target == Target::VideoHDR || (target == Target::Preview && _context->getSwapchain()->hdr());
     const auto &display = _context->getSwapchain()->display;
+    const float peak = video ? display.video_peak() : _context->getSwapchain()->peak_nits();
+    const float white = std::min(display.paper_white, peak);
     const auto background = hdr && _hdrBlackBackground && _context->plainBackground
         ? glm::vec4(_context->backgroundColor, _bloomThreshold) : glm::vec4(0.f);
     const TonemapPush push{background, _exposure, _mode, bloom ? _bloomIntensity : 0.f,
-                           hdr ? display.peak / display.paper_white : 0.f, display.shoulder,
-                           display.paper_white, target};
+                           hdr ? peak / white : 0.f, display.shoulder, white, target};
     if (video)
         return filter(*graph, "Tonemap.Video", "tonemap.video", input, bloom,
                       _context->getDrawExtent(), VK_FORMAT_R16G16B16A16_UNORM, push);

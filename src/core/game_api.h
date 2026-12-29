@@ -721,7 +721,8 @@ struct WindowSettings
     uint32_t logical_width{1920};
     uint32_t logical_height{1080};
     float render_scale{1.0f};
-    render_output::Output output{render_output::Output::SDR};
+    render_output::Output output{render_output::Output::Auto};
+    float hdr_peak_nits{0.f};
     render_output::Output active_output{render_output::Output::SDR}; // May fall back on this display.
 };
 

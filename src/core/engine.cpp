@@ -469,7 +469,7 @@ void VulkanEngine::init(bool headless, SwapchainManager::Output output, const ch
     _swapchainManager->init(_deviceManager.get(), _resourceManager.get(), config.mesh);
     _swapchainManager->set_render_extent(_drawExtent);
     _swapchainManager->display.requested = output;
-    _swapchainManager->init_swapchain();
+    _swapchainManager->init_swapchain(headless ? nullptr : _window);
 
     // Fill remaining context pointers now that managers exist
     _context->descriptorLayouts = _descriptorManager.get();
@@ -1659,6 +1659,7 @@ void VulkanEngine::draw()
         VK_CHECK(presentResult);
     }
 
+    if (_swapchainManager->poll_display()) resize_requested = true;
     _frameNumber++;
 }
 

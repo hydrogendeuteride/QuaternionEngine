@@ -3,6 +3,7 @@
 #include <core/types.h>
 #include <core/config.h>
 #include <core/display.h>
+#include <core/display/monitor.h>
 
 class ResourceManager;
 class DeviceManager;
@@ -16,13 +17,19 @@ public:
     static bool is_hdr(Output mode) { return mode == Output::ScRGB || mode == Output::HDR10; }
     struct DisplaySettings
     {
-        Output requested = Output::SDR;
+        Output requested = Output::Auto;
         float paper_white = 160.f;
-        float peak = 418.f;
-        float ui_white = 140.f;
+        float peak = 0.f; // Zero follows the monitor.
+        float ui_white = 0.f;
         float shoulder = 1.f;
+
+        // An export must not change when the preview moves between monitors.
+        float video_peak() const { return peak > 0.f ? peak : 1000.f; }
     } display;
 
+    float peak_nits() const;
+    float ui_nits() const;
+    bool poll_display();
     Output output() const { return _output; }
     bool hdr() const { return is_hdr(_output); }
     bool encode_srgb() const { return _encode_srgb; }
@@ -39,7 +46,7 @@ public:
     void cleanup();
 
     void set_window_extent_from_window(struct SDL_Window *window);
-    void init_swapchain();
+    void init_swapchain(SDL_Window *window);
     void create_swapchain(uint32_t width, uint32_t height);
     void destroy_swapchain();
     void resize_swapchain(struct SDL_Window *window);
@@ -72,6 +79,8 @@ private:
     ResourceManager* _resourceManager = nullptr;
 
     VkSwapchainKHR _swapchain = nullptr;
+    std::unique_ptr<render_output::MonitorProbe> _probe;
+    render_output::Monitor _monitor;
     Output _output = Output::SDR;
     bool _encode_srgb = false;
     float _sc_rgb_scale = 1.f;

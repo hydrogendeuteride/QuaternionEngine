@@ -209,7 +209,7 @@ public:
     std::function<void(RenderGraph &, RGImageHandle)> output_pass;
 
 	//initializes everything in the engine
-    void init(bool headless = false, SwapchainManager::Output output = SwapchainManager::Output::SDR,
+    void init(bool headless = false, SwapchainManager::Output output = SwapchainManager::Output::Auto,
               const char *title = "Vulkan Engine",
               RendererConfig config = {});
 

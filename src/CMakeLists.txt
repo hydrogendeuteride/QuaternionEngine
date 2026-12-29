@@ -20,6 +20,7 @@ if(VKR_PARTICLES OR VKR_EFFECTS)
 endif()
 
 add_library(vulkan_renderer STATIC ${VULKAN_ENGINE_SOURCES})
+include(cmake/display.cmake)
 add_library(vulkan_renderer::renderer ALIAS vulkan_renderer)
 set_property(TARGET vulkan_renderer PROPERTY VKR_SHADERS "${renderer_shaders}")
 set_property(TARGET vulkan_renderer PROPERTY VKR_MESH "${VKR_MESH}")

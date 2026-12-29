@@ -59,7 +59,7 @@ int main(int argc, char **argv)
     int result = 0;
     try
     {
-        engine.init(false, SwapchainManager::Output::SDR, "QuaternionEngine",
+        engine.init(false, SwapchainManager::Output::Auto, "QuaternionEngine",
                     {.particles = false, .effects = false});
 #if VKR_MESH
         open_scene(engine, argc > 1 ? argv[1] : nullptr);

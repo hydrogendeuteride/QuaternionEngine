@@ -1254,8 +1254,8 @@ void RenderGraph::add_letterbox(RGImageHandle sourceDraw, RGImageHandle targetSw
 
             const auto &display = swap->display;
             const float scale = swap->sc_rgb_scale();
-            const PresentPush pc{{minX, minY, sizeX, sizeY}, display.paper_white * scale,
-                                 display.ui_white * scale, display.peak * scale,
+            const PresentPush pc{{minX, minY, sizeX, sizeY}, std::min(display.paper_white, swap->peak_nits()) * scale,
+                                 swap->ui_nits() * scale, swap->peak_nits() * scale,
                                  static_cast<int>(capture ? SwapchainManager::Output::SDR : swap->output()),
                                  overlay.valid(), capture || swap->encode_srgb()};
             vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);

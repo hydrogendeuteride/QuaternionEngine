@@ -16,7 +16,7 @@ namespace render_output
 {
     bool DisplayCheck::advance(Output active, FrameCapture &frame, Output &next)
     {
-        constexpr std::array modes{Output::SDR, Output::ScRGB, Output::HDR10, Output::DisplayP3, Output::SDR};
+        constexpr std::array modes{Output::SDR, Output::ScRGB, Output::HDR10, Output::DisplayP3, Output::Auto, Output::SDR};
         std::cout << "Preview " << output_names[int(active)] << " for "
                   << output_names[int(modes[_phase])] << " request\n";
         if (frame.rgb.empty() || (_phase && frame.rgb != _reference) ||
