@@ -97,7 +97,11 @@ std::optional<fastgltf::Asset> load_gltf_asset(std::string_view file_path, const
 {
     fastgltf::Parser parser{};
     fastgltf::GltfDataBuffer data;
-    data.loadFromFile(file_path);
+    if (!data.loadFromFile(file_path))
+    {
+        Logger::error("Failed to read glTF file '{}'", file_path);
+        return std::nullopt;
+    }
 
     auto type = fastgltf::determineGltfFileType(&data);
     if (type == fastgltf::GltfType::glTF)
